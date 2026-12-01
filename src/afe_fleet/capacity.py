@@ -198,8 +198,14 @@ class CodexSessionTail:
                     payload = json.loads(line).get("payload") or {}
                 except (json.JSONDecodeError, AttributeError):
                     continue
-                if payload.get("type") == "token_count" and isinstance(payload.get("rate_limits"), dict):
-                    latest = payload["rate_limits"]
+                rl = payload.get("rate_limits")
+                if payload.get("type") != "token_count" or not isinstance(rl, dict):
+                    continue
+                # Codex also reports limit pools that have no windows for this plan (e.g.
+                # `limit_id: "premium"`, primary and secondary null): nothing to read there, and
+                # it must not hide the last reading that had windows.
+                if rl.get("primary") or rl.get("secondary") or rl.get("rate_limit_reached_type"):
+                    latest = rl
         return latest
 
 

@@ -55,6 +55,27 @@ def test_following_a_codex_session_file(tmp_path):
     assert CodexSessionTail(None).poll() is None
 
 
+def test_codex_pool_without_windows_is_skipped(tmp_path):
+    # Seen live: Codex also writes a `premium` pool with no windows; it must neither raise nor hide
+    # the reading before it.
+    premium = {"limit_id": "premium", "limit_name": None, "primary": None, "secondary": None,
+               "credits": {"has_credits": False, "unlimited": False, "balance": "0"},
+               "individual_limit": None, "spend_control_reached": None, "plan_type": None,
+               "rate_limit_reached_type": None}
+    day = tmp_path / "sessions" / "2026" / "12" / "01"
+    day.mkdir(parents=True)
+    f = day / "rollout.jsonl"
+    tail = CodexSessionTail(str(tmp_path))
+    f.write_text(json.dumps({"payload": {"type": "token_count", "rate_limits": premium}}) + "\n")
+    assert tail.poll() is None
+    with f.open("a") as fh:
+        fh.write(json.dumps({"payload": {"type": "token_count", "rate_limits": CODEX_RATE_LIMITS}}) + "\n")
+        fh.write(json.dumps({"payload": {"type": "token_count", "rate_limits": premium}}) + "\n")
+    assert tail.poll() == CODEX_RATE_LIMITS
+    with pytest.raises(UsageUnknown):
+        parse_codex_session(premium, NOW)  # the parser stays strict; callers skip or catch
+
+
 def test_observations_queries_and_warnings(tmp_path, caplog):
     clock = [NOW]
     queries = []

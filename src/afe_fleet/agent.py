@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .agentchoice import AgentChoice, cli_args
-from .capacity import CodexSessionTail, parse_claude_stream, parse_codex_session
+from .capacity import CodexSessionTail, UsageUnknown, parse_claude_stream, parse_codex_session
 from .config import AgentConfig
 from .events import NOWHERE, Events
 
@@ -603,8 +603,12 @@ def _codex_turn(rt: Runtime, ws: Workspace, argv: list[str], env: dict[str, str]
     next_tail = 0.0
 
     def follow_usage() -> None:
+        # Best effort: a usage report we cannot read must never fail the attempt.
         if tail is not None and (rl := tail.poll()):
-            rt.usage.observe(parse_codex_session(rl, time.time()), "stream")
+            try:
+                rt.usage.observe(parse_codex_session(rl, time.time()), "stream")
+            except UsageUnknown as e:
+                log.warning("codex session usage unreadable: %s", e)
 
     while proc.poll() is None or t.is_alive():
         t.join(1.0)
