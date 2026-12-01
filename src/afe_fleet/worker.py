@@ -516,7 +516,14 @@ class Worker:
         last = {"worker": self.worker_id, "summary": summary, "progress": (result or {}).get("progress"),
                 "agent": {**choice.to_json(), "reason": run.reason, "exit": run.exit_code, "turns": run.turns,
                           "session": run.session_id}}
-        if not changed:
+        # Continuing an open PR whose branch already holds the finished work (say a previous
+        # attempt fixed the review but called itself partial): the agent verifies, commits nothing
+        # and reports success. That is not a failure; send the same head back to review. Without
+        # this the task can never leave `work`, and every such attempt adds a strike.
+        verified_as_is = (not changed and start != base_ref and not infra and verify.ok
+                          and (result or {}).get("outcome") == "success" and run.reason == "exit"
+                          and isinstance(prev, dict) and prev.get("repo") == proj["repo"] and self._pr_open(prev))
+        if not changed and not verified_as_is:
             self.infra_failures = self.infra_failures + 1 if infra else 0
             last.update(outcome="failure", debug={
                 "kind": "infra" if infra else "task",
@@ -576,8 +583,9 @@ class Worker:
             pr["approved_sha"] = approved
         try:
             if reuse:
-                self.forge.comment(pr, f"Attempt {lease.epoch} by `{self.worker_id}` ({choice.describe()}) pushed "
-                                       f"`{head[:12]}`.\n\n{summary}\n\nVerify: {'passed' if verify.ok else 'failed'}")
+                did = f"verified `{head[:12]}` as is (no new commits)" if verified_as_is else f"pushed `{head[:12]}`"
+                self.forge.comment(pr, f"Attempt {lease.epoch} by `{self.worker_id}` ({choice.describe()}) {did}."
+                                       f"\n\n{summary}\n\nVerify: {'passed' if verify.ok else 'failed'}")
             elif isinstance(prev, dict) and prev.get("number") and prev.get("repo") == proj["repo"] \
                     and prev.get("number") != pr.get("number") and self._pr_open(prev):
                 self.forge.close(prev, f"Superseded by {pr.get('url') or '#' + str(pr.get('number'))} "
