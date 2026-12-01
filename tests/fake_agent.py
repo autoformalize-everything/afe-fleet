@@ -4,6 +4,8 @@ FAKE_AGENT selects the behaviour:
   work         write solution.txt ("ok"), commit, result.json success
   fix          first turn writes a wrong solution; the repair turn fixes it
   nothing      change nothing; result.json failure
+  partial      write solution.txt, commit, result.json partial
+  verified     change nothing; result.json success (the branch already holds the work)
   uncommitted  write solution.txt but do not commit (the worker commits it)
   approve      review.json approve
   changes      review.json changes
@@ -53,6 +55,12 @@ for line in sys.stdin:
         (work / "solution.txt").write_text("wrong\n" if turn == 1 else "ok\n")
         commit(f"attempt {turn}")
         (out / "result.json").write_text(json.dumps({"outcome": "success", "summary": f"turn {turn}"}))
+    elif mode == "partial":
+        (work / "solution.txt").write_text("ok\n")
+        commit("solve, but call it partial")
+        (out / "result.json").write_text(json.dumps({"outcome": "partial", "summary": "most of it"}))
+    elif mode == "verified":
+        (out / "result.json").write_text(json.dumps({"outcome": "success", "summary": "already done; re-verified"}))
     elif mode == "nothing":
         (out / "result.json").write_text(json.dumps({"outcome": "failure", "debug": "could not do it"}))
     elif mode in ("approve", "changes"):

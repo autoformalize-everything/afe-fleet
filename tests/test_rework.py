@@ -79,6 +79,28 @@ def test_rework_after_approval_merges_the_base_and_scopes_the_next_review(world)
     assert any("merged and accepted" in a for a in admin.sweep())
 
 
+def test_an_open_pr_that_already_holds_the_work_goes_back_to_review(world):
+    # Seen live: an attempt fixes the review but calls itself partial; the next attempts find
+    # nothing to do and report success with no commits. That must reach review, not add strikes.
+    forge = FakeForge()
+    alice, carol = make_worker(world, "alice", "partial", forge), make_worker(world, "carol", "verified", forge)
+    assert alice.run_once()
+    st = status(world, "demo/a")
+    assert st.core.need is Need.WORK and st.core.pr
+    head = st.core.pr["head_sha"]
+    assert carol.run_once()
+    st = status(world, "demo/a")
+    assert st.core.need is Need.REVIEW and st.core.strikes == 0
+    assert st.core.pr["head_sha"] == head and st.last["outcome"] == "success"
+
+
+def test_success_without_commits_on_new_work_is_still_a_failure(world):
+    carol = make_worker(world, "carol", "verified", FakeForge())
+    assert carol.run_once()
+    st = status(world, "demo/a")
+    assert st.core.need is Need.WORK and st.core.strikes == 1 and st.core.pr is None
+
+
 def test_prompts():
     review = REVIEW_PROMPT.format(task="t", sha="HEAD1", base="main", task_dir="/t", out_dir="/o", extra="",
                                   scoped=APPROVED_NOTE.format(approved="OLD1", sha="HEAD1", base="main"))
