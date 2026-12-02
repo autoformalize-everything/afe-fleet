@@ -31,7 +31,7 @@ from .agentchoice import AgentChoice
 from .config import HostConfig, Loaded, fleet_home, id_slug, worker_home
 from .configrepo import TaskDef
 from .events import EventLog, Events
-from .coord import Coord, Fenced, GitCoord, Lease, ServerCoord, Unreachable, Want
+from .coord import Coord, Fenced, GitCoord, Lease, ServerCoord, Unreachable, Want, spec_issue
 from .forge import Forge, ForgeError
 from .gitutil import GitError, repo_url
 from .model import Outcome, Verdict
@@ -54,10 +54,24 @@ Do the task. Commit your work with clear messages as you go. When you are done, 
 {out_dir}/result.json (this exact path: it is outside the repository, and no result file
 belongs in the repository):
 
-    {{"outcome": "success" | "partial" | "failure",
+    {{"outcome": "success" | "partial" | "failure" | "spec_broken",
       "summary": "<what you did>",
       "progress": "<what is left, if anything>",
-      "debug": "<why it failed or what blocked you, if anything>"}}
+      "debug": "<why it failed or what blocked you, if anything>",
+      "spec_issue": <only with "spec_broken", see below>}}
+
+If the task itself cannot be done as written (its checks contradict each other or the
+project's own sources, the files it allows are too few to do it, it asks for behaviour the
+code it describes does not have, or upstream code is wrong where the task says to follow it),
+do not work around it and do not change files outside the task's scope to make it pass. Report
+"spec_broken", with
+
+    "spec_issue": {{"kind": "contradictory_check" | "paths_too_narrow" | "spec_mismatch" | "upstream_bug",
+                   "evidence": "<file:line, or the failing check's output, that shows it>",
+                   "suggested_fix": "<the exact change to the task, its checks or its paths>"}}
+
+The task is then held for a person to fix its definition instead of being retried. Use it
+only for a fault in the task; a task that is merely hard is "partial" or "failure".
 
 Before you finish, do what the reviewer will do, because everything they find costs another
 round:{checks}
@@ -475,15 +489,19 @@ class Worker:
         paths = td.meta.get("paths", proj.get("paths"))  # what the task may change; None: anything
 
         def check() -> Verify:
-            """The verify command, then the task's scope."""
+            """The verify command, then the task's scope. After a well-formed `spec_broken`
+            report, no repair turn: pressing the agent to pass a broken task is what invites
+            working around it."""
             v = run_verify(rt, ws, verify_cmd, self.host.agent.max_wall)
+            if spec_issue(self._read_json(ws.out / "result.json")) is not None:
+                v = Verify(v.ok, v.log, final=True)
             bad = out_of_scope(git, base_ref, paths) if paths else []
             if not bad:
                 return v
             return Verify(False, (f"{v.log}\n\n" if not v.ok else "")
                           + f"This task may change only: {', '.join(paths)}. These files are outside that; undo "
                           f"the changes to them (`git checkout origin/{base} -- FILE`, or `git rm` a file the "
-                          "branch added), and keep result files out of the repository:\n" + "\n".join(bad))
+                          "branch added), and keep result files out of the repository:\n" + "\n".join(bad), final=v.final)
 
         prompt = WORK_PROMPT.format(
             task=lease.task, extra=proj.get("prompt", ""), base=base, notes=notes,
@@ -510,12 +528,19 @@ class Worker:
             verify = Verify(False, "changed outside the task's scope: " + ", ".join(bad))
         if shutdown:
             log.info("%s: worker shutting down; reporting what exists", lease.task)
-        infra = run.reason == "error" or shutdown or (run.turns == 0 and not changed)
         claimed = (result or {}).get("outcome", "success")
         summary = (result or {}).get("summary", "")
+        # The agent says the task's definition is broken: hold the task for a person (coord.
+        # blocked_on_spec) instead of retrying it. Never an infrastructure failure.
+        issue = None if shutdown else spec_issue(result)
+        infra = issue is None and (run.reason == "error" or shutdown or (run.turns == 0 and not changed))
+        # `spec`: what the attempt was told to do, so that a later edit of the task is visible
         last = {"worker": self.worker_id, "summary": summary, "progress": (result or {}).get("progress"),
+                "spec": td.spec,
                 "agent": {**choice.to_json(), "reason": run.reason, "exit": run.exit_code, "turns": run.turns,
                           "session": run.session_id}}
+        if claimed == "spec_broken" and issue is None and not shutdown:
+            log.warning("%s: spec_broken without a well-formed spec_issue; an ordinary failure", lease.task)
         # Continuing an open PR whose branch already holds the finished work (say a previous
         # attempt fixed the review but called itself partial): the agent verifies, commits nothing
         # and reports success. That is not a failure; send the same head back to review. Without
@@ -526,7 +551,8 @@ class Worker:
         if not changed and not verified_as_is:
             self.infra_failures = self.infra_failures + 1 if infra else 0
             last.update(outcome="failure", debug={
-                "kind": "infra" if infra else "task",
+                "kind": "spec_broken" if issue else "infra" if infra else "task",
+                **({"spec_issue": issue} if issue else {}),
                 "detail": (result or {}).get("debug") or "; ".join(run.errors) or f"agent ended: {run.reason}",
                 "transcript_tail": self._tail(ws.transcript)})
             with ev.span("report", outcome="failure"):
@@ -535,7 +561,7 @@ class Worker:
             log.info("%s: failure (%s)", lease.task, run.reason)
             return
         self.infra_failures = 0
-        success = (verify.ok and claimed not in ("failure", "partial") and run.reason == "exit"
+        success = (verify.ok and claimed not in ("failure", "partial", "spec_broken") and run.reason == "exit"
                    and not shutdown)
         push_url, owner = self.forge.push_target(proj["repo"], self.host.gh_user, self.host.push) \
             if "/" in proj["repo"] and not proj["repo"].startswith(("/", ".")) else (code_url, "")
@@ -600,7 +626,10 @@ class Worker:
             last["outcome"] = "success"
             self.coord.report(lease, Outcome("success", pr), last)
         else:
-            last.update(outcome="partial", debug={"kind": "task", "verify_ok": verify.ok,
+            # What the agent committed before finding the task broken is kept on the PR (a draft).
+            last.update(outcome="partial", debug={"kind": "spec_broken" if issue else "task",
+                                                  **({"spec_issue": issue} if issue else {}),
+                                                  "verify_ok": verify.ok,
                                                   "detail": (result or {}).get("debug"),
                                                   "verify_log": verify.log[-4000:]})
             self.coord.report(lease, Outcome("part", pr), last)

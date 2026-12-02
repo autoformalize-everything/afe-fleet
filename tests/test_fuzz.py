@@ -4,11 +4,12 @@ import json
 import os
 import stat
 import sys
+from dataclasses import replace
 
 from conftest import edit_repo, git
 
 from afe_fleet.configrepo import ConfigRepo
-from afe_fleet.fuzz import Runner, load_campaigns, signature
+from afe_fleet.fuzz import Runner, load_campaigns, signature, task_md, task_toml
 from afe_fleet.repocache import SharedRepo
 
 # A libFuzzer stand-in. Fuzzing (-fork=...) writes the inputs listed in $FAKE_FUZZ/crashes as
@@ -40,7 +41,7 @@ sys.exit(0)
 '''
 
 
-def setup(world, tmp_path, monkeypatch, max_open=1):
+def setup(world, tmp_path, monkeypatch, max_open=1, extra=""):
     ctl = tmp_path / "ctl"
     ctl.mkdir()
     monkeypatch.setenv("FAKE_FUZZ", str(ctl))
@@ -58,6 +59,7 @@ jobs = 2
 max_open = {max_open}
 paths = ["src/*"]
 fix = "Fix the decoder."
+{extra}
 '''})
     cfg = ConfigRepo(str(world.config_repo), tmp_path / "cfg.git")
     cancelled = []
@@ -165,3 +167,75 @@ def test_campaigns_do_not_change_task_specs(world, tmp_path, monkeypatch):
     setup(world, tmp_path, monkeypatch)
     after = {k: v.spec for k, v in cfg.load(cfg.fetch()).tasks.items()}
     assert before == after
+
+
+def finding(world, d):
+    return json.loads(git("show", f"main:{d}/finding.json", cwd=world.config_repo))
+
+
+def test_a_filed_task_asks_for_triage_first(world, tmp_path, monkeypatch):
+    _, _, _, c, _ = setup(world, tmp_path, monkeypatch, extra='upstream_bugs = "docs/upstream-bugs"')
+    rec = {"signature": "disagree BUG1", "size": 4, "found_on": "f" * 40, "output": "AFE-FUZZ: disagree BUG1"}
+    md = task_md(c, "abc123", rec)
+    for words in ("oracle_bug", "spec_and_oracle_bug", "upstream_c_bug", "harness_bug", '"spec_broken"',
+                  "spec_mismatch", "paths_too_narrow", "`docs/upstream-bugs/abc123.md`", "Fix the decoder."):
+        assert words in md, words
+    assert 'paths = ["src/*", "docs/upstream-bugs/abc123.md"]' in task_toml(c, "abc123")
+    assert 'paths = ["src/*", "docs/upstream-bugs/abc123.md"]' in task_toml(c, "abc123-r1")  # one report
+    # without a reports directory, an upstream bug is reported as a broken task instead
+    plain = replace(c, upstream_bugs=None)
+    assert 'spec_issue.kind = "upstream_bug"' in task_md(plain, "abc123", rec)
+    assert 'paths = ["src/*"]' in task_toml(plain, "abc123")
+
+
+def test_an_upstream_bug_is_not_filed_again_and_is_rechecked_until_gone(world, tmp_path, monkeypatch):
+    ctl, _, runner, c, cancelled = setup(world, tmp_path, monkeypatch, extra='upstream_bugs = "docs/upstream-bugs"')
+    assert c.upstream_bugs == "docs/upstream-bugs"
+    (ctl / "crashes").write_text("BUG1")
+    runner.round(c)
+    (d,) = sorted({n.rsplit("/", 1)[0] for n in files(world)})
+    h = d.rsplit("/", 1)[1]
+    assert finding(world, d)["state"] == "filed"
+    assert f'"docs/upstream-bugs/{h}.md"' in git("show", f"main:{d}/task.toml", cwd=world.config_repo)
+
+    # the task's PR adds the report, but the task is still open: the finding is left alone, since
+    # rewriting finding.json would change the open task's spec
+    edit_repo(world.code_repo, {f"docs/upstream-bugs/{h}.md": "# upstream: decoder accepts BUG1\n"})
+    acts = runner.round(c)
+    assert not any("upstream" in a for a in acts) and finding(world, d)["state"] == "filed"
+
+    # merged and done: now it is an upstream bug
+    edit_repo(world.config_repo, {f"{d}/done.json": '{"at": 0}\n'})
+    acts = runner.round(c)
+    assert any(f"{h}: an upstream bug, reported in docs/upstream-bugs/{h}.md" in a for a in acts)
+    rec = finding(world, d)
+    assert rec["state"] == "upstream_bug" and rec["upstream_report"] == f"docs/upstream-bugs/{h}.md"
+    assert not any("new finding" in a for a in acts)  # the same crash again: not a regression
+
+    acts = runner.round(c)  # and again
+    assert not any("new finding" in a or "upstream" in a for a in acts)
+    assert len({n.rsplit("/", 1)[0] for n in files(world)}) == 1
+
+    # upstream fixes it: rechecked, gone; its closed task is left as it is
+    (ctl / "fixed").write_text("BUG1")
+    (ctl / "crashes").write_text("")
+    acts = runner.round(c)
+    assert any(f"{h}: no longer fails" in a for a in acts)
+    assert finding(world, d)["state"] == "gone" and cancelled == []
+    # and if it comes back after that, it is a regression again
+    (ctl / "fixed").write_text("")
+    (ctl / "crashes").write_text("BUG1")
+    assert any("-r1: new finding" in a for a in runner.round(c))
+
+
+def test_a_report_for_a_queued_finding_marks_it_without_filing(world, tmp_path, monkeypatch):
+    """Reported upstream before it ever became a task (say, while another task held the slot)."""
+    ctl, _, runner, c, _ = setup(world, tmp_path, monkeypatch, max_open=0, extra='upstream_bugs = "docs/upstream-bugs"')
+    (ctl / "crashes").write_text("BUG1")
+    runner.round(c)
+    (d,) = sorted({n.rsplit("/", 1)[0] for n in files(world)})
+    assert finding(world, d)["state"] == "queued"
+    edit_repo(world.code_repo, {f"docs/upstream-bugs/{d.rsplit('/', 1)[1]}.md": "# upstream\n"})
+    runner.round(c)
+    assert finding(world, d)["state"] == "upstream_bug"
+    assert f"{d}/TASK.md" not in files(world)

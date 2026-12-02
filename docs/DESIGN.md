@@ -113,7 +113,7 @@ Firing it on a slow but living worker wastes that worker's effort and nothing el
 }
 ```
 
-- `last.outcome` is `success`, `partial` or `failure` for work leases, and `approve`, `changes`, `abstain`, `expired` or `rework` otherwise. `success` and `partial` always carry `pr`; `partial` and `failure` always carry `debug` and `progress`.
+- `last.outcome` is `success`, `partial` or `failure` for work leases (a `spec_broken` report is one of these, with `debug.kind = "spec_broken"`), and `approve`, `changes`, `abstain`, `expired` or `rework` otherwise. `success` and `partial` always carry `pr`; `partial` and `failure` always carry `debug` and `progress`.
 - Timestamps are informational. No decision compares a timestamp written by one machine against another machine's clock.
 - `spec_rev` is the config-repo commit the attempt read its task and project files from. `spec` is the task's content hash at that commit (section 5, "Where decisions come from"); `pr.spec` is the one the PR was written against.
 - `nonce` distinguishes two processes that share a worker id (a restarted worker must not silently inherit the old process's lease).
@@ -212,6 +212,7 @@ loop:
   maintain()       config / binary / unit update (only here, never mid-attempt); preflight
   snapshot()       fetch the config repo, then the lock branches
                    candidates = in the tree ∧ unleased ∧ need ∈ my kinds ∧ claimable ∧ deps done ∧ filter ∧ cooldown over
+                                ∧ not held as broken (work only)
   submit(claim)    CAS against the lock tip the decision was made on; records spec_rev and spec
                    if the claim created the branch: fetch the config repo again; done record → stop (section 4)
                    Lost → pick another immediately; nothing claimable → idle backoff 30 s … 2 min
@@ -304,6 +305,21 @@ Work branch name `task/<task-id>/e<epoch>`; PR found by head branch before creat
 | any way | — | empty | `failure`, debug = last error and transcript ref |
 | 429/5xx/529 before any tool use, OOM, docker error | — | — | `failure` with `debug.kind = "infra"`; if a diff exists, `partial` |
 | 401/403 from the model API | — | — | `failure` (infra), then the worker stops claiming and reports itself unhealthy |
+| `result.json` says `spec_broken` with a well-formed `spec_issue` | — (no repair turn) | empty / non-empty | `failure` / `partial` (draft PR), `debug.kind = "spec_broken"`, `debug.spec_issue`; never infra |
+
+**A broken task.** An agent that finds the task itself at fault reports `"outcome": "spec_broken"` with
+`"spec_issue": {"kind", "evidence", "suggested_fix"}`, `kind` one of `contradictory_check` (the task's checks
+contradict each other or the sources), `paths_too_narrow` (the fix needs files the task may not change),
+`spec_mismatch` (the task describes behaviour the code does not have), `upstream_bug` (upstream code is wrong where
+the task says to follow it). A report without a well-formed `spec_issue` is an ordinary failure. Once the agent has
+written such a report, a failing verify is not sent back for repair: pressing it to pass is what invites
+working around the task. Every work report records the task's `spec` in `last.spec`. While `last.debug.kind` is
+`spec_broken`, `need = work` and `last.spec` is the task's current content hash, no worker claims its work
+(`coord.blocked_on_spec`): a retry would fail the same way. Nothing is written to hold it, so nothing has to be
+written to release it: editing the task (its directory or its `project.toml`) changes the hash, and the task is
+claimable at once. A task whose definition changed since its last report also skips the failure backoff, since
+the strikes were earned against a definition that no longer exists. The state machine is unchanged: the hold is
+a selection rule like the backoff, outside `Core`.
 
 **Heartbeat.** A separate thread, every 5 minutes (TTL 20 minutes):
 
@@ -412,6 +428,7 @@ A stateless, level-triggered reconciler. Every sweep derives what to do from wha
 | Open PR not referenced by any status for over an hour | close as superseded |
 | Anything changed | regenerate `STATUS.md` in the config repo, one commit per sweep. A summary for humans; no worker reads it |
 | Open issue in the lock repo with `write-request` in the title | grant its creator write access (below) |
+| `need = work`, held as broken (section 5, "A broken task") | nothing to write; log it once per admin process and list it in `STATUS.md` with the evidence and the suggested fix |
 
 - The merge does not trust `status.json` alone. It also requires what GitHub itself authenticates: the PR exists, its head is the reviewed SHA, and CI is green on that SHA.
 - After a polling gap longer than one heartbeat interval (admin restart, GitHub outage), all TTL timers restart. Otherwise an outage would expire every lease at once.

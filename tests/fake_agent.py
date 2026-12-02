@@ -10,6 +10,9 @@ FAKE_AGENT selects the behaviour:
   approve      review.json approve
   changes      review.json changes
   hang         print init, then never answer
+  spec_broken  change nothing; result.json spec_broken with a well-formed spec_issue
+  spec_broken_bare     change nothing; result.json spec_broken without a spec_issue
+  spec_broken_partial  write wrong.txt, commit, result.json spec_broken (verify fails)
 """
 
 import json
@@ -63,6 +66,15 @@ for line in sys.stdin:
         (out / "result.json").write_text(json.dumps({"outcome": "success", "summary": "already done; re-verified"}))
     elif mode == "nothing":
         (out / "result.json").write_text(json.dumps({"outcome": "failure", "debug": "could not do it"}))
+    elif mode.startswith("spec_broken"):
+        if mode == "spec_broken_partial" and turn == 1:
+            (work / "wrong.txt").write_text("half\n")
+            commit("half of it, then found the task broken")
+        res = {"outcome": "spec_broken", "summary": "the task cannot be done as written"}
+        if mode != "spec_broken_bare":
+            res["spec_issue"] = {"kind": "paths_too_narrow", "evidence": "TASK.md:1 needs spec/X.lean",
+                                 "suggested_fix": "add spec/X.lean to paths"}
+        (out / "result.json").write_text(json.dumps(res))
     elif mode in ("approve", "changes"):
         (out / "review.json").write_text(json.dumps({"verdict": mode, "summary": f"fake review: {mode}",
                                                      "comments": [{"path": "solution.txt", "line": 1,

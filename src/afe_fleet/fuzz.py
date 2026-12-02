@@ -16,6 +16,7 @@ in `tasks/<project>/fuzz.toml` (outside every task's directory, so it changes no
     priority = 70       # of the tasks it files (higher is claimed first)
     paths = ["projects/bzip2/oracle/Bzip2/Oracle/*", "projects/bzip2/tests/vectors/*"]
     fix = "Fix the oracle. Add input.bin to tests/vectors with libbz2's verdict."
+    upstream_bugs = "projects/bzip2/docs/upstream-bugs"   # optional, see "Triage" below
 
 A round, on a fresh worktree of the project's base branch in the project's image:
 
@@ -29,6 +30,18 @@ A round, on a fresh worktree of the project's base branch in the project's image
      `tasks/<project>/fuzz-findings/<campaign>/<hash>/` with `input.bin` and `finding.json`. With
      no TASK.md it is a record, not a task. While fewer than `max_open` findings are open tasks,
      the oldest queued one gets a TASK.md and a task.toml and becomes one.
+
+Triage. A filed task asks its agent to classify the input before fixing anything: a bug in what
+the task may change (fix it); a bug that also needs the spec or proofs changed, or in the
+harness itself (report the task broken, `spec_broken`, so that a person widens it instead of the
+agent working around its `paths`); or a bug in the upstream code (do not bend the spec to it).
+With `upstream_bugs` set, the task may add a report `<upstream_bugs>/<hash>.md` in the code repo.
+Once such a report is on the base branch and the finding's task is closed, the finding's state
+becomes `upstream_bug`: the same signature is never filed again, but the input is still rechecked
+every round and the finding becomes `gone` when it stops failing (fixed upstream, or a quirk
+toggle in the harness now steps around it).
+
+Finding states: `queued` → `filed` → (`upstream_bug` →) `gone`.
 
 What lasts: findings are in the config repo the moment they are found, so a restart, another
 host or a full disk loses none; `max_open` only paces when they become tasks. The corpus lives
@@ -91,6 +104,10 @@ class Campaign:
     paths: list[str] = field(default_factory=list)
     fix: str = DEFAULT_FIX
     priority: int = 70  # of the tasks it files: bugs before new work
+    upstream_bugs: str | None = None  # directory in the code repo for upstream-bug reports
+
+    def upstream_report(self, h: str) -> str | None:
+        return f"{self.upstream_bugs.rstrip('/')}/{h}.md" if self.upstream_bugs else None
 
     @property
     def key(self) -> str:
@@ -125,7 +142,8 @@ def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
                     else float(c.get("minutes", 10)),
                     jobs=int(c.get("jobs", 8)), max_open=int(c.get("max_open", 3)),
                     paths=list(c.get("paths", [])), fix=str(c.get("fix", DEFAULT_FIX)),
-                    priority=int(c.get("priority", 70))))
+                    priority=int(c.get("priority", 70)),
+                    upstream_bugs=str(c["upstream_bugs"]) if c.get("upstream_bugs") else None))
             except (KeyError, TypeError, ValueError) as e:
                 log.warning("%s: bad campaign %s: %s", path, c.get("name", "?"), e)
     return out
@@ -306,10 +324,26 @@ class Runner:
         known = self.findings(tree, c)
         changes: dict[str, bytes | None] = {}
 
-        # recheck what is open
-        with self.ev.span("fuzz-recheck", open=sum(1 for f in known if not f.closed)):
+        # findings documented as upstream bugs on the base branch. Only once their task (if any)
+        # is closed: rewriting finding.json changes an open task's spec, which would expire its
+        # lease or send its PR back.
+        for f in known:
+            report = c.upstream_report(f.hash.split("-r")[0])
+            if (report and f.record.get("state") not in ("upstream_bug", "gone") and (f.closed or not f.is_task)
+                    and (work / report).is_file()):
+                f.record.update(state="upstream_bug", upstream_bug_at=_iso(self.clock()), upstream_bug_on=sha,
+                                upstream_report=report)
+                changes[f"{f.path}/finding.json"] = _json(f.record)
+                acts.append(f"{f.hash}: an upstream bug, reported in {report}; not filed again")
+
+        # recheck what is open, and what is an upstream bug (to notice when it stops failing)
+        def live(f: Finding) -> bool:
+            state = f.record.get("state")
+            return state != "gone" and (not f.closed or state == "upstream_bug")
+
+        with self.ev.span("fuzz-recheck", open=sum(1 for f in known if live(f))):
             for f in known:
-                if f.closed or f.record.get("state") == "gone":
+                if not live(f):
                     continue
                 raw = self.config.read_file(tree.rev, f"{f.path}/input.bin")
                 if raw is None:
@@ -322,7 +356,7 @@ class Runner:
                 f.record.update(state="gone", gone_at=_iso(self.clock()), gone_on=sha)
                 changes[f"{f.path}/finding.json"] = _json(f.record)
                 acts.append(f"{f.hash}: no longer fails on {c.base} {sha[:10]}")
-                if f.is_task:
+                if f.is_task and not f.closed:  # a closed one (an upstream bug's) has its record
                     try:
                         self.cancel(f.path[len(TASKS_DIR) + 1:], f"fuzz: no longer fails on {c.base} {sha[:10]}")
                         acts.append(f"{f.hash}: task cancelled")
@@ -357,6 +391,8 @@ class Runner:
                     continue
                 if h in seen:
                     f = seen[h]
+                    if f.record.get("state") == "upstream_bug":
+                        continue  # known and reported upstream: not ours to fix again
                     if f.record.get("state") == "gone" or f.closed:
                         # it was fixed, and fails again: a regression, filed anew
                         h = f"{h}-r{sum(1 for k in seen if k.startswith(h))}"
@@ -391,11 +427,13 @@ class Runner:
             f.record["filed_at"] = _iso(self.clock())
             changes[f"{f.path}/finding.json"] = _json(f.record)
             changes[f"{f.path}/TASK.md"] = task_md(c, f.hash, f.record).encode()
-            changes[f"{f.path}/task.toml"] = task_toml(c).encode()
+            changes[f"{f.path}/task.toml"] = task_toml(c, f.hash).encode()
             acts.append(f"{f.hash}: filed as task {f.path[len(TASKS_DIR) + 1:]}")
         if changes:
             msg = f"fuzz {c.key}: {len(new)} new finding(s), " \
                   f"{sum(1 for a in acts if 'filed as task' in a)} filed, {sum(1 for a in acts if 'no longer' in a)} gone"
+            if n := sum(1 for a in acts if "an upstream bug" in a):
+                msg += f", {n} upstream"
             with self.ev.span("fuzz-file"):
                 self.config.write(changes, msg)
         state = self._state(c)
@@ -405,6 +443,17 @@ class Runner:
 
 
 def task_md(c: Campaign, h: str, rec: dict) -> str:
+    report = c.upstream_report(h.split("-r")[0])
+    upstream = (f"""Write a report to `{report}`: the minimal reproducer (this input, or a smaller one),
+   what the upstream code does with it and where (`file.c:LINE`), what the format's normative
+   rule says instead, and why this is upstream's fault. If the differential harness must get
+   past it to keep fuzzing, add a quirk toggle for it where the project keeps them (with its
+   entry in the project's deviation ledger, if it has one) instead of changing the normative
+   spec. Once the report is on `{c.base}`, the fuzz runner files this signature no more, and
+   keeps rechecking the input to notice when it stops failing.""" if report else
+                """Do not bend the spec or the oracle to match upstream. Report `spec_broken` with
+   `spec_issue.kind = "upstream_bug"`, the reproducer and the upstream `file.c:LINE` as the
+   evidence, so that a person decides how the project records it.""")
     return f"""# Fuzz finding `{h}`: {rec['signature']}
 
 The `{c.name}` fuzz campaign found an input that makes `{c.target}` fail: `input.bin` in this
@@ -417,19 +466,37 @@ It printed:
 {rec['output']}
 ```
 
-{c.fix}
+## First, classify it
+
+Before changing anything, find out whose fault the failure is, and say which in the summary,
+with the evidence (the upstream `file.c:LINE`, the spec clause, the oracle line):
+
+1. **A bug in what this task may change** (`oracle_bug`). {c.fix}
+2. **The spec (or the proofs) are wrong too** (`spec_and_oracle_bug`): fixing it properly needs
+   files outside this task's `paths`. Do not work around the `paths`. Report
+   `"outcome": "spec_broken"` with `spec_issue.kind = "spec_mismatch"`, listing in
+   `suggested_fix` every spec and proof file that must change and how. A person widens the task.
+3. **Upstream is wrong** (`upstream_c_bug`): the upstream C code violates the format's normative
+   rule. Never change the normative spec to match it; whether the oracle follows upstream is up
+   to the project (above). {upstream}
+4. **The harness is wrong** (`harness_bug`): the fuzz harness compares the wrong things, or
+   mishandles the input. If its files are outside this task's `paths`, report `spec_broken` with
+   `spec_issue.kind = "paths_too_narrow"`, naming the harness file and the fix.
 
 ## Done when
 
-- `{c.target} input.bin` exits 0 on your branch, and the project's checks pass.
+- `{c.target} input.bin` exits 0 on your branch, and the project's checks pass; or, for an
+  upstream bug, the report above is written (and the input passes if you added a quirk toggle);
+  or you reported `spec_broken`.
 
 The fuzz runner reruns this input on `{c.base}` after every round and cancels this task if the
 input stops failing there (fixed by another change).
 """
 
 
-def task_toml(c: Campaign) -> str:
-    paths = ", ".join(json.dumps(p) for p in c.paths)
+def task_toml(c: Campaign, h: str = "") -> str:
+    report = c.upstream_report(h.split("-r")[0]) if h else None
+    paths = ", ".join(json.dumps(p) for p in [*c.paths, *([report] if report and report not in c.paths else [])])
     return f"# Filed by the fuzz runner (campaign {c.key}).\npriority = {c.priority}\npaths = [{paths}]\n"
 
 

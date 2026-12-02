@@ -99,6 +99,7 @@ class Workspace:
 class Verify:
     ok: bool
     log: str
+    final: bool = False  # no repair turn, even if not ok (the agent reported the task broken)
 
 
 @dataclass
@@ -497,7 +498,7 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
                 with ev.span("verify") as end:
                     run.verify = verify()
                     end["ok"] = run.verify.ok
-                if run.verify.ok or repairs <= 0 or wrapped:
+                if run.verify.ok or run.verify.final or repairs <= 0 or wrapped:
                     proc.stdin.close()
                 else:
                     repairs -= 1
@@ -681,7 +682,7 @@ def run_codex(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
             with ev.span("verify") as end:
                 run.verify = verify()
                 end["ok"] = run.verify.ok
-            if run.verify.ok or repairs <= 0 or wrapped or run.session_id is None:
+            if run.verify.ok or run.verify.final or repairs <= 0 or wrapped or run.session_id is None:
                 break
             if time.monotonic() - start > cfg.max_wall:
                 break
