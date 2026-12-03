@@ -148,8 +148,13 @@ def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
         if proj_raw is None:
             log.warning("%s: no project.toml beside it; skipped", path)
             continue
-        proj = tomllib.loads(proj_raw.decode())
-        for c in tomllib.loads(config.read_file(rev, path).decode()).get("campaign", []):
+        try:  # one bad push must not stop the other projects' campaigns
+            proj = tomllib.loads(proj_raw.decode())
+            doc = tomllib.loads(config.read_file(rev, path).decode())
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+            log.warning("%s: unreadable (%s); its campaigns skipped", path, e)
+            continue
+        for c in doc.get("campaign", []):
             try:
                 out.append(Campaign(
                     project=project_dir[len(TASKS_DIR) + 1:], name=str(c["name"]), target=str(c["target"]),

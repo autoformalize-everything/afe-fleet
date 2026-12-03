@@ -279,10 +279,13 @@ def cmd_fuzz(args) -> int:
 
     events = EventLog(fleet_home(loaded.fleet.name) / "events", "fuzz")
     runner = Runner(loaded.config, home, cancel=cancel, events=events.bind("fuzz"))
-    campaigns = load_campaigns(loaded.config, loaded.config.fetch())
+    rev = loaded.config.fetch()
+    if rev is None:
+        log.warning("the config repo %s has no branch %s yet: no campaigns", loaded.config.url, loaded.config.branch)
+    campaigns = load_campaigns(loaded.config, rev) if rev else []
     wanted = set(args.campaign or [])
     chosen = [c for c in campaigns if not wanted or c.key in wanted or c.name in wanted]
-    if not chosen:
+    if not chosen and (wanted or args.once or args.import_dir):
         raise ValueError(f"no campaign{' named ' + ', '.join(sorted(wanted)) if wanted else 's'} in the config repo "
                          f"(tasks/<project>/fuzz.toml); there are: {', '.join(c.key for c in campaigns) or 'none'}")
     if args.import_dir:
@@ -294,11 +297,15 @@ def cmd_fuzz(args) -> int:
                 print(f"{c.key}: {a}")
         return 0
     stop = threading.Event()
-    log.info("fuzz runner for %s%s", ", ".join(c.key for c in chosen),
-             "" if wanted else ", and any campaign added later")
+    if wanted:
+        log.info("fuzz runner for %s", ", ".join(c.key for c in chosen))
+    else:
+        log.info("fuzz runner for %s, and any campaign added later",
+                 ", ".join(c.key for c in chosen) or "no campaign yet")
     try:
-        # no --campaign: every campaign of each round's config, so one pushed later runs too
-        runner.run_forever(stop, wanted or None)
+        # no --campaign: every campaign of each pass's config, so one pushed later runs too. With
+        # --campaign: what it named at startup (a bare name must not match a later project's).
+        runner.run_forever(stop, {c.key for c in chosen} if wanted else None)
     except KeyboardInterrupt:
         stop.set()
     return 0
@@ -410,7 +417,9 @@ def parser() -> argparse.ArgumentParser:
     fz = sub.add_parser("fuzz", help="fuzz campaigns without a model, filing findings as tasks (fuzz.py)")
     fz.add_argument("action", choices=["run"])
     fz.add_argument("source")
-    fz.add_argument("--campaign", action="append", help="only this campaign (name or project/name); repeatable")
+    fz.add_argument("--campaign", action="append",
+                    help="only this campaign (name or project/name, matched at startup); repeatable. "
+                    "Without it, every campaign, including any pushed while the runner runs")
     fz.add_argument("--once", action="store_true", help="one round of each campaign now, then exit")
     fz.add_argument("--import", dest="import_dir", metavar="DIR",
                     help="first add the files under DIR to the campaigns' corpora")
