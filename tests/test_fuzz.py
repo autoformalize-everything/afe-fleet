@@ -410,3 +410,61 @@ def test_a_task_closed_during_the_build_is_not_filed_again(world, tmp_path, monk
     # the next round sees both, and marks it an upstream bug
     acts = runner.round(c)
     assert any(f"{h}: an upstream bug" in a for a in acts) and not any("new finding" in a for a in acts)
+
+
+
+def cmd_fuzz(world, monkeypatch, loaded=None, **opts):
+    """`afe-fleet fuzz run` with a stub Runner: what it would run forever with, or its rounds."""
+    import argparse
+
+    from afe_fleet import cli, fuzz
+    seen = {"rounds": []}
+
+    class StubRunner:
+        def __init__(self, *a, **kw):
+            pass
+
+        def run_forever(self, stop, only=None):
+            seen["only"] = only
+
+        def round(self, c):
+            seen["rounds"].append(c.key)
+            return []
+
+    monkeypatch.setattr(fuzz, "Runner", StubRunner)
+    monkeypatch.setattr(cli, "load", lambda source: loaded or world.loaded())
+    args = argparse.Namespace(**{"source": "x", "campaign": None, "once": False, "import_dir": None, **opts})
+    assert cli.cmd_fuzz(args) == 0
+    return seen
+
+
+def test_fuzz_run_without_campaign_runs_whatever_each_pass_finds(world, tmp_path, monkeypatch):
+    import pytest
+    setup(world, tmp_path, monkeypatch)
+    assert cmd_fuzz(world, monkeypatch)["only"] is None  # so a campaign pushed later runs too
+    # named: what the names matched at startup, so a bare name skips a later project's campaign
+    assert cmd_fuzz(world, monkeypatch, campaign=["dec"])["only"] == {"demo/dec"}
+    with pytest.raises(ValueError, match="no campaign named nope"):
+        cmd_fuzz(world, monkeypatch, campaign=["nope"])
+
+
+def test_fuzz_run_starts_before_there_is_any_campaign(world, tmp_path, monkeypatch):
+    import pytest
+
+    from afe_fleet.configrepo import ConfigRepo
+    assert cmd_fuzz(world, monkeypatch)["only"] is None  # no fuzz.toml yet: waits for one
+    with pytest.raises(ValueError, match="no campaigns"):
+        cmd_fuzz(world, monkeypatch, once=True)  # but one round of nothing is a mistake
+    # nor is there a config branch yet
+    nobranch = replace(world.loaded(), config=ConfigRepo(str(world.config_repo), tmp_path / "nb.git", branch="nope"))
+    assert cmd_fuzz(world, monkeypatch, loaded=nobranch)["only"] is None
+
+
+def test_a_malformed_fuzz_toml_skips_only_its_project(world, tmp_path, monkeypatch):
+    ctl, cfg, runner, c, _ = setup(world, tmp_path, monkeypatch)
+    proj = git("show", "main:tasks/demo/project.toml", cwd=world.config_repo) + "\n"
+    edit_repo(world.config_repo, {"tasks/other/project.toml": proj, "tasks/other/fuzz.toml": "[[campaign]\n"})
+    assert [x.key for x in load_campaigns(cfg, cfg.fetch())] == ["demo/dec"]
+    edit_repo(world.config_repo, {"tasks/other/project.toml": "repo = [\n",
+                                  "tasks/other/fuzz.toml": "[[campaign]]\nname = \"x\"\n"})
+    assert [x.key for x in load_campaigns(cfg, cfg.fetch())] == ["demo/dec"]
