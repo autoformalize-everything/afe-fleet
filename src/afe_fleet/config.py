@@ -179,6 +179,10 @@ class AgentConfig:
     plugin_dir: str = ""  # container runtime: the container-tools plugin (default: the one shipped here)
     codex_exec_server: str = ""  # container runtime, codex: static exec-server binary (default: next to codex)
     usage_command: list[str] = field(default_factory=list)  # prints the CLI's usage JSON (capacity.py)
+    # claude: let the agent start subagents (the Agent tool, workflows). Off by default: one agent
+    # fanning out to a dozen parallel subagents, each free to pick its own model, spends what a
+    # dozen workers would, past every limit the fleet sets per worker.
+    subagents: bool = False
     max_wall: float = 4 * 3600
     stall: float = 20 * 60
     repairs: int = 2
@@ -224,7 +228,8 @@ class HostConfig:
         for k, v in CODEX_DEFAULTS.get(cli_name, {}).items():
             setattr(agent, k, list(v))
         for k in ("runtime", "cli", "command", "mounts", "env", "docker_args", "repairs", "isolate_home",
-                  "model_args", "effort_args", "network", "plugin_dir", "codex_exec_server", "usage_command"):
+                  "model_args", "effort_args", "network", "plugin_dir", "codex_exec_server", "usage_command",
+                  "subagents"):
             if k in a:
                 setattr(agent, k, a[k])
         agentchoice.validate(a, str(path))

@@ -412,6 +412,18 @@ def _codex_tokens(u: object) -> dict | None:
             "cache_read": u.get("cached_input_tokens"), "reasoning": u.get("reasoning_output_tokens")}
 
 
+# Claude Code's tools that start more model sessions from one agent: subagents (Agent, formerly
+# Task) and workflows. Denied unless [agent] subagents = true (config.AgentConfig.subagents).
+SUBAGENT_TOOLS = ["Agent", "Task", "Workflow"]
+
+
+def claude_args(cfg, choice: AgentChoice | None) -> list[str]:
+    """Flags after the configured claude command: the subagent tools denied, then model and effort.
+    The deny list comes first: --disallowedTools takes any number of values, up to the next flag."""
+    deny = [] if cfg.subagents else ["--disallowedTools", *SUBAGENT_TOOLS]
+    return deny + cli_args(choice or AgentChoice(), cfg.model_args, cfg.effort_args)
+
+
 def user_message(text: str) -> str:
     return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
 
@@ -423,7 +435,7 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
         return run_codex(rt, ws, prompt, verify=verify, cancel=cancel, repairs=repairs, choice=choice)
     cfg = rt.cfg
     repairs = cfg.repairs if repairs is None else repairs
-    argv, env, cwd = rt.agent_argv(ws, cli_args(choice or AgentChoice(), cfg.model_args, cfg.effort_args))
+    argv, env, cwd = rt.agent_argv(ws, claude_args(cfg, choice))
     rt.remove_strays()
     try:
         rt.start(ws)
