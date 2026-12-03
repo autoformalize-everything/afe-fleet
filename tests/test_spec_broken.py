@@ -112,3 +112,33 @@ def test_a_redefined_task_skips_the_backoff_but_an_unchanged_one_does_not(world)
     old = replace(st, last={k: v for k, v in st.last.items() if k != "spec"})
     assert eligible(t.tasks["demo/a"], old, want, set()) is None
     assert json.dumps(st.to_json())  # still plain JSON
+
+
+def test_spec_broken_with_changes_outside_paths_still_gets_a_turn_to_undo_them(world):
+    """No repair turn for the checks after spec_broken, but one for the task's scope: otherwise
+    the out-of-scope edit goes into the partial PR that the next attempt continues from."""
+    only_a(world)
+    edit_repo(world.config_repo, {"tasks/demo/a/task.toml": 'paths = ["solution.txt", "attempts.txt"]\n'})
+    forge = FakeForge()
+    alice = make_worker(world, "alice", "spec_broken_scope", forge)
+    assert alice.run_once()
+    st = status(world, "demo/a")
+    assert st.last["agent"]["turns"] == 2  # the repair turn, which removed wrong.txt
+    assert st.last["debug"]["kind"] == "spec_broken"
+    assert "outside" not in json.dumps(st.last)  # in scope at the end
+    assert blocked_on_spec(tree(world).tasks["demo/a"], st) is not None  # and held
+
+
+def test_status_md_fences_a_workers_evidence(world):
+    only_a(world)
+    forge = FakeForge()
+    alice = make_worker(world, "alice", "spec_broken", forge)
+    admin = make_admin(world, forge)
+    assert alice.run_once()
+    md = admin.status_md()
+    assert "```\nTASK.md:1 needs spec/X.lean\n```" in md and "```\nadd spec/X.lean to paths\n```" in md
+    # announced once; released and held again (same epoch, same spec): announced again
+    assert any("held" in a for a in admin.sweep())
+    assert not any("held" in a for a in admin.sweep())
+    admin.t.blocked.clear()  # what a sweep with the task released leaves
+    assert any("held" in a for a in admin.sweep())

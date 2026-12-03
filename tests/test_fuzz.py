@@ -181,7 +181,7 @@ def test_a_filed_task_asks_for_triage_first(world, tmp_path, monkeypatch):
                   "spec_mismatch", "paths_too_narrow", "`docs/upstream-bugs/abc123.md`", "Fix the decoder."):
         assert words in md, words
     assert 'paths = ["src/*", "docs/upstream-bugs/abc123.md"]' in task_toml(c, "abc123")
-    assert 'paths = ["src/*", "docs/upstream-bugs/abc123.md"]' in task_toml(c, "abc123-r1")  # one report
+    assert 'paths = ["src/*", "docs/upstream-bugs/abc123-r1.md"]' in task_toml(c, "abc123-r1")  # its own
     # without a reports directory, an upstream bug is reported as a broken task instead
     plain = replace(c, upstream_bugs=None)
     assert 'spec_issue.kind = "upstream_bug"' in task_md(plain, "abc123", rec)
@@ -222,10 +222,20 @@ def test_an_upstream_bug_is_not_filed_again_and_is_rechecked_until_gone(world, t
     acts = runner.round(c)
     assert any(f"{h}: no longer fails" in a for a in acts)
     assert finding(world, d)["state"] == "gone" and cancelled == []
-    # and if it comes back after that, it is a regression again
+    # another bug takes the one open slot (max_open = 1)
+    (ctl / "crashes").write_text("BUG2")
+    assert any("filed as task" in a for a in runner.round(c))
+    # and if BUG1 comes back after that, it is a regression again, queued behind BUG2
     (ctl / "fixed").write_text("")
     (ctl / "crashes").write_text("BUG1")
     assert any("-r1: new finding" in a for a in runner.round(c))
+    assert finding(world, f"{d}-r1")["state"] == "queued"
+    # h.md, still on the branch, is about h: it does not make the regression an upstream bug
+    (ctl / "crashes").write_text("")
+    acts = runner.round(c)
+    assert not any("upstream" in a for a in acts)
+    assert finding(world, f"{d}-r1")["state"] == "queued"
+    assert f'"docs/upstream-bugs/{h}-r1.md"' in task_toml(c, f"{h}-r1")
 
 
 def test_a_report_for_a_queued_finding_marks_it_without_filing(world, tmp_path, monkeypatch):
@@ -279,3 +289,88 @@ paths = ["src/*"]
     assert not [a for a in acts if "filed as task" in a]  # the group already has max_open = 1 open
     assert len({n.rsplit("/", 1)[0] for n in files(world)}) == 2
     assert "-max_len=150000" in (ctl / "fuzzed").read_text()
+
+
+def test_a_group_must_agree_and_must_not_orphan_findings(world, tmp_path, monkeypatch):
+    ctl, cfg, runner, c, _ = setup(world, tmp_path, monkeypatch)
+    (ctl / "crashes").write_text("BUG1")
+    runner.round(c)  # findings under fuzz-findings/dec/
+    target = c.target
+    base = f'''build = ["sh", "-c", "true"]
+target = "{target}"
+paths = ["src/*"]
+'''
+    edit_repo(world.config_repo, {"tasks/demo/fuzz.toml": f'''
+[[campaign]]
+name = "dec"
+group = "decoders"
+{base}
+[[campaign]]
+name = "big"
+group = "small"
+{base}
+[[campaign]]
+name = "big2"
+group = "small"
+{base.replace('"src/*"', '"src/*", "tests/*"')}
+'''})
+    names = sorted(x.name for x in load_campaigns(cfg, cfg.fetch()))
+    # dec: findings under its own name would be orphaned; big2: its paths differ from big's
+    assert names == ["big"]
+
+
+def test_a_filing_that_lost_a_race_is_retriaged(world, tmp_path, monkeypatch):
+    from afe_fleet.configrepo import WriteConflict
+    ctl, cfg, runner, c, _ = setup(world, tmp_path, monkeypatch, max_open=1)
+    (ctl / "crashes").write_text("BUG1")
+    real = runner.config.write
+    calls = []
+
+    def racing(changes, msg, **kw):
+        calls.append(kw.get("base"))
+        if len(calls) == 1:
+            raise WriteConflict("changed since base: x")
+        return real(changes, msg, **kw)
+    monkeypatch.setattr(runner.config, "write", racing)
+    acts = runner.round(c)
+    assert any("lost a race" in a for a in acts) and not files(world)
+    assert calls[0]  # the round passed the tree it read as the base
+    (ctl / "crashes").write_text("")  # nothing new fuzzed: the kept crash is filed
+    acts = runner.round(c)
+    assert any("new finding: disagree BUG1" in a for a in acts)
+    assert not list((runner.state_dir(c) / "pending").iterdir())
+
+
+def test_write_with_a_base_refuses_to_overwrite(world, tmp_path):
+    import pytest
+    from afe_fleet.configrepo import WriteConflict
+    cfg = ConfigRepo(str(world.config_repo), tmp_path / "w.git")
+    base = cfg.fetch()
+    edit_repo(world.config_repo, {"tasks/demo/x.txt": "theirs\n"})
+    with pytest.raises(WriteConflict):
+        cfg.write({"tasks/demo/x.txt": b"mine\n"}, "mine", base=base)
+    cfg.write({"tasks/demo/y.txt": b"mine\n"}, "other path", base=base)  # untouched paths: fine
+
+
+def test_a_task_closed_during_the_build_is_not_filed_again(world, tmp_path, monkeypatch):
+    """The report PR merges and the task is closed while a round builds. The round read the
+    config tree before the code, so it sees the task open and the crash as known: no regression
+    is filed for a bug whose report has just landed."""
+    ctl, _, runner, c, _ = setup(world, tmp_path, monkeypatch, extra='upstream_bugs = "docs/upstream-bugs"')
+    (ctl / "crashes").write_text("BUG1")
+    runner.round(c)
+    (d,) = sorted({n.rsplit("/", 1)[0] for n in files(world)})
+    h = d.rsplit("/", 1)[1]
+
+    def commit(bare, path, text):
+        seed = bare.with_name(bare.name + "-seed")
+        return (f"git -C {seed} pull -q --rebase origin main && mkdir -p {(seed / path).parent} && "
+                f"printf '{text}' > {seed / path} && git -C {seed} add -A && "
+                f"git -C {seed} commit -q -m merged && git -C {seed} push -q origin HEAD:main")
+    build = " && ".join([commit(world.code_repo, f"docs/upstream-bugs/{h}.md", "report"),
+                         commit(world.config_repo, f"{d}/done.json", '{"at": 0}')])
+    acts = runner.round(replace(c, build=["sh", "-c", build]))
+    assert not any("new finding" in a for a in acts), acts
+    # the next round sees both, and marks it an upstream bug
+    acts = runner.round(c)
+    assert any(f"{h}: an upstream bug" in a for a in acts) and not any("new finding" in a for a in acts)

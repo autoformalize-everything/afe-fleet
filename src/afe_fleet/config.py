@@ -232,6 +232,8 @@ class HostConfig:
                   "subagents"):
             if k in a:
                 setattr(agent, k, a[k])
+        if not isinstance(agent.subagents, bool):  # "false" would be truthy: the deny list silently gone
+            raise ValueError(f"{path}: [agent] subagents must be true or false")
         agentchoice.validate(a, str(path))
         agent.choice_table = {k: a[k] for k in ("model", "effort", *agentchoice.KINDS) if k in a}
         cli = {k: overrides[k] for k in ("model", "effort") if overrides.get(k)}

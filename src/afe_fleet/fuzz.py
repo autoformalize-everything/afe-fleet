@@ -22,7 +22,10 @@ in `tasks/<project>/fuzz.toml` (outside every task's directory, so it changes no
 Groups. Tiers of one harness (small inputs often, large ones rarely, with different flags) are
 campaigns with the same target and the same `group`: each keeps its own corpus and schedule, but
 they share one findings directory, `fuzz-findings/<group>/`, so a disagreement both find is filed
-once, and `max_open` counts the group's open tasks.
+once, and `max_open` counts the group's open tasks. They must agree on what decides a finding's
+fate (target, build, paths, fix, upstream_bugs, max_open, priority): a campaign that differs from
+its group's first is skipped, with a warning. So is one that joins a group under another name
+while findings exist under its own: give an existing campaign `group = <its name>`.
 
 A round, on a fresh worktree of the project's base branch in the project's image:
 
@@ -77,7 +80,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import parse_duration
-from .configrepo import TASKS_DIR, ConfigRepo, Tree
+from .configrepo import TASKS_DIR, ConfigRepo, Tree, WriteConflict
 from .events import NOWHERE, Events
 from .gitutil import repo_url
 from .repocache import SharedRepo
@@ -159,6 +162,34 @@ def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
                     group=str(c.get("group", ""))))
             except (KeyError, TypeError, ValueError) as e:
                 log.warning("%s: bad campaign %s: %s", path, c.get("name", "?"), e)
+    return _check_groups(config, rev, out)
+
+
+# What the campaigns of one group must agree on: each reruns every finding of the group with its
+# own target, and whichever files a queued finding decides its task's paths and instructions.
+GROUP_SHARED = ("target", "build", "image", "prepare", "paths", "fix", "upstream_bugs", "max_open", "priority")
+
+
+def _check_groups(config: ConfigRepo, rev: str, campaigns: list[Campaign]) -> list[Campaign]:
+    """Drop, with a warning, a campaign that disagrees with its group's first on GROUP_SHARED, or
+    that names a group other than itself while findings exist under its own name: they would be
+    orphaned (no longer rechecked, cancelled or counted) and their crashes filed again."""
+    first: dict[str, Campaign] = {}
+    out = []
+    for c in campaigns:
+        if c.group and c.group != c.name:
+            own = f"{TASKS_DIR}/{c.project}/{FINDINGS}/{c.name}/"
+            if config.git("ls-tree", "-r", "--name-only", rev, own).strip():
+                log.warning("campaign %s: group %r, but findings exist under %s; move them to the group's "
+                            "directory or set group = %r. Skipped", c.key, c.group, own, c.name)
+                continue
+        ref = first.setdefault(c.findings_key, c)
+        diff = [k for k in GROUP_SHARED if getattr(c, k) != getattr(ref, k)]
+        if diff:
+            log.warning("campaign %s: group %s with %s, but its %s differ; skipped", c.key, c.findings_key,
+                        ref.name, ", ".join(diff))
+            continue
+        out.append(c)
     return out
 
 
@@ -305,14 +336,19 @@ class Runner:
     def round(self, c: Campaign) -> list[str]:
         acts: list[str] = []
         sd = self.state_dir(c)
-        for d in ("corpus", "art", "inputs", "home"):
+        for d in ("corpus", "art", "inputs", "home", "pending"):
             (sd / d).mkdir(parents=True, exist_ok=True)
         with self.ev.span("fuzz-round", campaign=c.key) as end:
+            # The config tree first, then the code: a task closed in the tree is then closed on
+            # code at least this new, so a report merged with it is in the worktree. Read after
+            # the code, a task closed during the build would look closed without its report, and
+            # its crash would be filed again as a regression.
+            tree = self.config.load(self.config.fetch())
             repo = self.repo(c.repo)
             repo.fetch()
             wt = repo.add(sd / "work", f"origin/{c.base}")
             try:
-                acts = self._round(c, sd, wt.path, wt.git("rev-parse", "HEAD"), repo.path)
+                acts = self._round(c, sd, wt.path, wt.git("rev-parse", "HEAD"), repo.path, tree)
             finally:
                 repo.remove(wt)
                 state = {**self._state(c), "last_round": self.clock()}
@@ -322,7 +358,7 @@ class Runner:
             log.info("%s: %s", c.key, a)
         return acts
 
-    def _round(self, c: Campaign, sd: Path, work: Path, sha: str, git_dir: Path) -> list[str]:
+    def _round(self, c: Campaign, sd: Path, work: Path, sha: str, git_dir: Path, tree: Tree) -> list[str]:
         acts: list[str] = []
         box = self.make_sandbox(c.image, work, [work, git_dir, sd], c.jobs, sd / "home")
         target = str(work / c.target)
@@ -333,7 +369,6 @@ class Runner:
                     end["error"] = "build failed"
                     log.error("%s: %s failed (%s):\n%s", c.key, cmd, p.returncode, (p.stdout + p.stderr)[-3000:])
                     return [f"build failed at {sha[:10]}; no round"]
-        tree = self.config.load(self.config.fetch())
         known = self.findings(tree, c)
         changes: dict[str, bytes | None] = {}
 
@@ -341,7 +376,7 @@ class Runner:
         # is closed: rewriting finding.json changes an open task's spec, which would expire its
         # lease or send its PR back.
         for f in known:
-            report = c.upstream_report(f.hash.split("-r")[0])
+            report = c.upstream_report(f.hash)  # a regression h-rN has its own: h.md is about h
             if (report and f.record.get("state") not in ("upstream_bug", "gone") and (f.closed or not f.is_task)
                     and (work / report).is_file()):
                 f.record.update(state="upstream_bug", upstream_bug_at=_iso(self.clock()), upstream_bug_on=sha,
@@ -387,7 +422,8 @@ class Runner:
         with self.ev.span("fuzz-campaign", jobs=c.jobs, minutes=c.minutes) as end:
             p = box.run(cmd, c.minutes * 60 + 600)
             end["exit"] = p.returncode
-        crashes = sorted(a for a in art.iterdir() if a.name.startswith(ARTIFACTS))
+        # and the crashes of a round whose filing lost a race (below), triaged again on this tree
+        crashes = sorted(a for d in (art, sd / "pending") for a in d.iterdir() if a.name.startswith(ARTIFACTS))
 
         # triage
         seen = {f.hash: f for f in known}
@@ -447,8 +483,20 @@ class Runner:
                   f"{sum(1 for a in acts if 'filed as task' in a)} filed, {sum(1 for a in acts if 'no longer' in a)} gone"
             if n := sum(1 for a in acts if "an upstream bug" in a):
                 msg += f", {n} upstream"
-            with self.ev.span("fuzz-file"):
-                self.config.write(changes, msg)
+            with self.ev.span("fuzz-file") as end:
+                try:
+                    # base: never overwrite what another writer (a tier of the same group, another
+                    # runner) changed since this round read the tree
+                    self.config.write(changes, msg, base=tree.rev)
+                except WriteConflict as e:
+                    end["conflict"] = str(e)
+                    for a in crashes:
+                        if a.parent == art:
+                            shutil.copyfile(a, sd / "pending" / a.name)
+                    return acts + [f"filing lost a race ({e}); nothing written, the crashes are triaged "
+                                   "again next round"]
+        for a in (sd / "pending").iterdir():
+            a.unlink()
         state = self._state(c)
         state.update(last_sha=sha, last_artifacts=len(crashes), corpus=sum(1 for _ in (sd / "corpus").iterdir()))
         (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")
@@ -456,7 +504,7 @@ class Runner:
 
 
 def task_md(c: Campaign, h: str, rec: dict) -> str:
-    report = c.upstream_report(h.split("-r")[0])
+    report = c.upstream_report(h)
     upstream = (f"""Write a report to `{report}`: the minimal reproducer (this input, or a smaller one),
    what the upstream code does with it and where (`file.c:LINE`), what the format's normative
    rule says instead, and why this is upstream's fault. If the differential harness must get
@@ -508,7 +556,7 @@ input stops failing there (fixed by another change).
 
 
 def task_toml(c: Campaign, h: str = "") -> str:
-    report = c.upstream_report(h.split("-r")[0]) if h else None
+    report = c.upstream_report(h) if h else None
     paths = ", ".join(json.dumps(p) for p in [*c.paths, *([report] if report and report not in c.paths else [])])
     return f"# Filed by the fuzz runner (campaign {c.key}).\npriority = {c.priority}\npaths = [{paths}]\n"
 

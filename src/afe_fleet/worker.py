@@ -490,8 +490,9 @@ class Worker:
 
         def check() -> Verify:
             """The verify command, then the task's scope. After a well-formed `spec_broken`
-            report, no repair turn: pressing the agent to pass a broken task is what invites
-            working around it."""
+            report, no repair turn for the checks: pressing the agent to pass a broken task is what
+            invites working around it. Changes outside the task's paths still get one, to undo
+            them: they would otherwise go into the partial PR the next attempt continues from."""
             v = run_verify(rt, ws, verify_cmd, self.host.agent.max_wall)
             if spec_issue(self._read_json(ws.out / "result.json")) is not None:
                 v = Verify(v.ok, v.log, final=True)
@@ -501,7 +502,7 @@ class Worker:
             return Verify(False, (f"{v.log}\n\n" if not v.ok else "")
                           + f"This task may change only: {', '.join(paths)}. These files are outside that; undo "
                           f"the changes to them (`git checkout origin/{base} -- FILE`, or `git rm` a file the "
-                          "branch added), and keep result files out of the repository:\n" + "\n".join(bad), final=v.final)
+                          "branch added), and keep result files out of the repository:\n" + "\n".join(bad), final=False)
 
         prompt = WORK_PROMPT.format(
             task=lease.task, extra=proj.get("prompt", ""), base=base, notes=notes,

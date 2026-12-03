@@ -30,6 +30,10 @@ from pathlib import Path
 from . import agentchoice
 from .gitutil import Git, GitError
 
+
+class WriteConflict(Exception):
+    """config write with a `base`: another writer changed some of the same paths since then."""
+
 log = logging.getLogger(__name__)
 
 TASKS_DIR = "tasks"
@@ -189,13 +193,22 @@ class ConfigRepo:
 
     # -- admin writes ------------------------------------------------------------------------
 
-    def write(self, changes: dict[str, bytes | None], message: str, tries: int = 10) -> str:
+    def write(self, changes: dict[str, bytes | None], message: str, tries: int = 10,
+              base: str | None = None) -> str:
         """Commit `changes` (path → content, None = delete) on the branch, compare-and-swap on
-        its tip, retrying on contention. Idempotent: no commit if nothing changes."""
+        its tip, retrying on contention. Idempotent: no commit if nothing changes.
+
+        A retry replays the same contents on the new tip. With `base`, the commit the changes were
+        computed from, it raises WriteConflict instead when the tip has changed any of these paths
+        since `base`: replaying would overwrite another writer's work."""
         index = self.git.dir / "afe-index"
         env = {"GIT_INDEX_FILE": str(index)}
         for _ in range(tries):
             parent = self.fetch()
+            if base and parent and parent != base:
+                moved = set(self.git("diff", "--name-only", base, parent).splitlines())
+                if clash := sorted(moved & set(changes)):
+                    raise WriteConflict(f"changed since {base[:10]}: {', '.join(clash[:5])}")
             index.unlink(missing_ok=True)
             if parent:
                 self.git("read-tree", parent, env=env)
