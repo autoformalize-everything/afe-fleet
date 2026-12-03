@@ -499,10 +499,16 @@ class Worker:
             bad = out_of_scope(git, base_ref, paths) if paths else []
             if not bad:
                 return v
-            return Verify(False, (f"{v.log}\n\n" if not v.ok else "")
-                          + f"This task may change only: {', '.join(paths)}. These files are outside that; undo "
-                          f"the changes to them (`git checkout origin/{base} -- FILE`, or `git rm` a file the "
-                          "branch added), and keep result files out of the repository:\n" + "\n".join(bad), final=False)
+            scope = (f"This task may change only: {', '.join(paths)}. These files are outside that; undo "
+                     f"the changes to them (`git checkout origin/{base} -- FILE`, or `git rm` a file the "
+                     "branch added), and keep result files out of the repository:\n" + "\n".join(bad))
+            if v.final:
+                # after spec_broken: only the files, not the check failures it was told not to chase
+                return Verify(False, scope, final=False,
+                              repair="You reported this task broken; that report stands, and the checks are "
+                                     "not yours to fix. Only undo your changes outside the task's paths, "
+                                     "commit, and finish again.\n\n" + scope)
+            return Verify(False, (f"{v.log}\n\n" if not v.ok else "") + scope, final=False)
 
         prompt = WORK_PROMPT.format(
             task=lease.task, extra=proj.get("prompt", ""), base=base, notes=notes,

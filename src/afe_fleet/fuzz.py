@@ -22,9 +22,12 @@ in `tasks/<project>/fuzz.toml` (outside every task's directory, so it changes no
 Groups. Tiers of one harness (small inputs often, large ones rarely, with different flags) are
 campaigns with the same target and the same `group`: each keeps its own corpus and schedule, but
 they share one findings directory, `fuzz-findings/<group>/`, so a disagreement both find is filed
-once, and `max_open` counts the group's open tasks. They must agree on what decides a finding's
+once, and `max_open` counts the group's open tasks (a soft limit across runners: tiers running
+at the same time can each promote one, so it can be passed by one per concurrent tier). They
+must agree on what decides a finding's
 fate (target, build, paths, fix, upstream_bugs, max_open, priority): a campaign that differs from
-its group's first is skipped, with a warning. So is one that joins a group under another name
+its group's reference (the campaign named after the group, else the first) is skipped, with a
+warning. So is one that joins a group under another name
 while findings exist under its own: give an existing campaign `group = <its name>`.
 
 A round, on a fresh worktree of the project's base branch in the project's image:
@@ -171,17 +174,20 @@ GROUP_SHARED = ("target", "build", "image", "prepare", "paths", "fix", "upstream
 
 
 def _check_groups(config: ConfigRepo, rev: str, campaigns: list[Campaign]) -> list[Campaign]:
-    """Drop, with a warning, a campaign that disagrees with its group's first on GROUP_SHARED, or
+    """Drop, with a warning, a campaign that disagrees with its group's reference on GROUP_SHARED, or
     that names a group other than itself while findings exist under its own name: they would be
     orphaned (no longer rechecked, cancelled or counted) and their crashes filed again."""
-    first: dict[str, Campaign] = {}
+    # the reference of a group: the campaign named after it (an existing one keeps running when
+    # a misconfigured tier is added, wherever in the file), else the first
+    first: dict[str, Campaign] = {c.findings_key: c for c in campaigns if c.name == (c.group or c.name)}
     out = []
     for c in campaigns:
         if c.group and c.group != c.name:
             own = f"{TASKS_DIR}/{c.project}/{FINDINGS}/{c.name}/"
             if config.git("ls-tree", "-r", "--name-only", rev, own).strip():
-                log.warning("campaign %s: group %r, but findings exist under %s; move them to the group's "
-                            "directory or set group = %r. Skipped", c.key, c.group, own, c.name)
+                # not "move them": a finding's hash is of its group, and its directory is its task id
+                log.warning("campaign %s: group %r, but findings exist under %s; set group = %r to keep "
+                            "them. Skipped", c.key, c.group, own, c.name)
                 continue
         ref = first.setdefault(c.findings_key, c)
         diff = [k for k in GROUP_SHARED if getattr(c, k) != getattr(ref, k)]
@@ -389,6 +395,7 @@ class Runner:
             state = f.record.get("state")
             return state != "gone" and (not f.closed or state == "upstream_bug")
 
+        to_cancel: list[Finding] = []  # after the write: a cancelled task always has its "gone" record
         with self.ev.span("fuzz-recheck", open=sum(1 for f in known if live(f))):
             for f in known:
                 if not live(f):
@@ -405,11 +412,7 @@ class Runner:
                 changes[f"{f.path}/finding.json"] = _json(f.record)
                 acts.append(f"{f.hash}: no longer fails on {c.base} {sha[:10]}")
                 if f.is_task and not f.closed:  # a closed one (an upstream bug's) has its record
-                    try:
-                        self.cancel(f.path[len(TASKS_DIR) + 1:], f"fuzz: no longer fails on {c.base} {sha[:10]}")
-                        acts.append(f"{f.hash}: task cancelled")
-                    except ValueError as e:  # e.g. approved and merging: leave it be
-                        acts.append(f"{f.hash}: task left open ({e})")
+                    to_cancel.append(f)
 
         # fuzz
         art = sd / "art"
@@ -497,6 +500,12 @@ class Runner:
                                    "again next round"]
         for a in (sd / "pending").iterdir():
             a.unlink()
+        for f in to_cancel:
+            try:
+                self.cancel(f.path[len(TASKS_DIR) + 1:], f"fuzz: no longer fails on {c.base} {sha[:10]}")
+                acts.append(f"{f.hash}: task cancelled")
+            except ValueError as e:  # e.g. approved and merging: leave it be
+                acts.append(f"{f.hash}: task left open ({e})")
         state = self._state(c)
         state.update(last_sha=sha, last_artifacts=len(crashes), corpus=sum(1 for _ in (sd / "corpus").iterdir()))
         (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")

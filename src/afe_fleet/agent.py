@@ -100,6 +100,11 @@ class Verify:
     ok: bool
     log: str
     final: bool = False  # no repair turn, even if not ok (the agent reported the task broken)
+    repair: str = ""  # the repair turn's whole message, if not the default "verify failed" one
+
+    def repair_message(self) -> str:
+        return self.repair or ("The verify command failed. Fix it, commit, and finish again.\n\n"
+                               f"```\n{self.log[-6000:]}\n```")
 
 
 @dataclass
@@ -514,8 +519,7 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
                     proc.stdin.close()
                 else:
                     repairs -= 1
-                    if not send("The verify command failed. Fix it, commit, and finish again.\n\n"
-                                f"```\n{run.verify.log[-6000:]}\n```"):
+                    if not send(run.verify.repair_message()):
                         proc.stdin.close()
                 last_output[0] = time.monotonic()  # verify time is not agent silence
             if proc.poll() is not None and not t.is_alive():
@@ -699,8 +703,7 @@ def run_codex(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
             if time.monotonic() - start > cfg.max_wall:
                 break
             repairs -= 1
-            message = ("The verify command failed. Fix it, commit, and finish again.\n\n"
-                       f"```\n{run.verify.log[-6000:]}\n```")
+            message = run.verify.repair_message()
     finally:
         ev.end("agent", reason=run.reason, exit=run.exit_code, turns=run.turns)
         rt.stop()

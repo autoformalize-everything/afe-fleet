@@ -44,6 +44,9 @@ emit({"type": "system", "subtype": "init", "session_id": f"fake-{os.getpid()}"})
 turn = 0
 for line in sys.stdin:
     msg = json.loads(line)
+    if os.environ.get("FAKE_AGENT_PROMPT_LOG"):  # lets tests see what the worker sent each turn
+        with open(os.environ["FAKE_AGENT_PROMPT_LOG"], "a") as f:
+            f.write(json.dumps(msg["message"]["content"]) + "\n")
     assert msg["type"] == "user"
     turn += 1
     if mode == "hang":

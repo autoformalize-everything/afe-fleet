@@ -317,6 +317,19 @@ group = "small"
     names = sorted(x.name for x in load_campaigns(cfg, cfg.fetch()))
     # dec: findings under its own name would be orphaned; big2: its paths differ from big's
     assert names == ["big"]
+    # the reference is the campaign named after the group, wherever it is in the file: a
+    # misconfigured tier added above it is the one skipped
+    edit_repo(world.config_repo, {"tasks/demo/fuzz.toml": f'''
+[[campaign]]
+name = "small2"
+group = "small"
+{base.replace('"src/*"', '"src/*", "tests/*"')}
+[[campaign]]
+name = "small"
+group = "small"
+{base}
+'''})
+    assert [x.name for x in load_campaigns(cfg, cfg.fetch())] == ["small"]
 
 
 def test_a_filing_that_lost_a_race_is_retriaged(world, tmp_path, monkeypatch):
@@ -339,6 +352,29 @@ def test_a_filing_that_lost_a_race_is_retriaged(world, tmp_path, monkeypatch):
     acts = runner.round(c)
     assert any("new finding: disagree BUG1" in a for a in acts)
     assert not list((runner.state_dir(c) / "pending").iterdir())
+
+
+def test_a_task_is_cancelled_only_once_its_gone_record_is_written(world, tmp_path, monkeypatch):
+    from afe_fleet.configrepo import WriteConflict
+    ctl, cfg, runner, c, cancelled = setup(world, tmp_path, monkeypatch, max_open=1)
+    (ctl / "crashes").write_text("BUG1")
+    runner.round(c)  # filed as a task
+    (ctl / "crashes").write_text("")
+    (ctl / "fixed").write_text("BUG1")
+    real = runner.config.write
+    lose = [True]
+
+    def racing(changes, msg, **kw):
+        if lose.pop() if lose else False:
+            raise WriteConflict("changed since base: x")
+        return real(changes, msg, **kw)
+    monkeypatch.setattr(runner.config, "write", racing)
+    acts = runner.round(c)
+    assert any("lost a race" in a for a in acts) and cancelled == []  # no record, so no cancellation
+    acts = runner.round(c)
+    assert any("task cancelled" in a for a in acts) and len(cancelled) == 1
+    (d,) = sorted({n.rsplit("/", 1)[0] for n in files(world)})
+    assert finding(world, d)["state"] == "gone"
 
 
 def test_write_with_a_base_refuses_to_overwrite(world, tmp_path):
