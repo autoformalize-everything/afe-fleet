@@ -283,6 +283,12 @@ input, so none is lost; at most `max_open` of them are tasks at a time, the rest
 turn. Each round reruns the open findings on the base branch and cancels the task of one that
 stopped failing. Agents fix one finding per task; the runner keeps finding.
 
+A finding's task first asks its agent whose fault the failure is: what the task may change (fix
+it), the spec or the harness as well (report the task `spec_broken`, which holds it for a person
+to widen), or the upstream code. With `upstream_bugs = "<dir>"` in the campaign, an upstream bug
+is written up as `<dir>/<hash>.md` in the code repo; once that is on the base branch, the
+signature is never filed again, and the input is rechecked each round until it stops failing.
+
     afe-fleet fuzz run autoformalize-everything/afe-tasks --once                 # one round now
     afe-fleet fuzz run autoformalize-everything/afe-tasks --import ~/old-corpus  # seed the corpus first
 

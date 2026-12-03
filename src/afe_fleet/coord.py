@@ -87,6 +87,41 @@ def _cooling(st: Status, now: float) -> bool:
     return now - at < min(300 * 2 ** st.core.strikes, 6 * 3600)
 
 
+SPEC_ISSUE_KINDS = ("contradictory_check", "paths_too_narrow", "spec_mismatch", "upstream_bug")
+
+
+def spec_issue(result: dict | None) -> dict | None:
+    """The agent's `spec_issue` from a `spec_broken` result, normalized, or None when the result
+    is not one or the issue is not well formed (a kind from SPEC_ISSUE_KINDS, non-empty
+    `evidence` and `suggested_fix`). Only a well-formed issue quarantines a task: a bare claim
+    that the task is broken is an ordinary failure."""
+    if not isinstance(result, dict) or result.get("outcome") != "spec_broken":
+        return None
+    issue = result.get("spec_issue")
+    if not isinstance(issue, dict) or issue.get("kind") not in SPEC_ISSUE_KINDS:
+        return None
+    out = {"kind": issue["kind"]}
+    for k in ("evidence", "suggested_fix"):
+        v = issue.get(k)
+        if not isinstance(v, str) or not v.strip():
+            return None
+        out[k] = v.strip()[:2000]  # status.json stays small (docs/DESIGN.md section 3)
+    return out
+
+
+def blocked_on_spec(td: TaskDef, st: Status) -> dict | None:
+    """The `spec_issue` that quarantines this task, or None. A worker reported the task's own
+    definition (TASK.md, task.toml, checks, paths) broken, and the definition has not changed
+    since: another attempt would fail the same way. Editing the task changes its `spec` hash,
+    which lifts the quarantine; nothing has to be written for that."""
+    last = st.last or {}
+    debug = last.get("debug")
+    if st.core.need is Need.WORK and isinstance(debug, dict) and debug.get("kind") == "spec_broken" \
+            and last.get("spec") == td.spec:
+        return debug.get("spec_issue") or {}
+    return None
+
+
 def eligible(td: TaskDef, st: Status, want: Want, done: set[str], now: float | None = None,
              closed: set[str] | None = None, new_work: bool = True) -> str | None:
     """The kind of claim `want` could make on this task, or None. `done` satisfies dependencies;
@@ -108,7 +143,11 @@ def eligible(td: TaskDef, st: Status, want: Want, done: set[str], now: float | N
             return None
     if any(d not in done for d in td.deps):
         return None
-    if _cooling(st, now if now is not None else time.time()):
+    if kind == "work" and blocked_on_spec(td, st) is not None:
+        return None
+    # The task's definition changed since its last attempt (someone fixed it): no backoff.
+    redefined = (st.last or {}).get("spec") not in (None, td.spec)
+    if not redefined and _cooling(st, now if now is not None else time.time()):
         return None
     return kind
 

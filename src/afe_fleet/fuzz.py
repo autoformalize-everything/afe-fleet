@@ -16,6 +16,19 @@ in `tasks/<project>/fuzz.toml` (outside every task's directory, so it changes no
     priority = 70       # of the tasks it files (higher is claimed first)
     paths = ["projects/bzip2/oracle/Bzip2/Oracle/*", "projects/bzip2/tests/vectors/*"]
     fix = "Fix the oracle. Add input.bin to tests/vectors with libbz2's verdict."
+    upstream_bugs = "projects/bzip2/docs/upstream-bugs"   # optional, see "Triage" below
+    group = "decompress"  # optional, default the name: campaigns of one group share findings
+
+Groups. Tiers of one harness (small inputs often, large ones rarely, with different flags) are
+campaigns with the same target and the same `group`: each keeps its own corpus and schedule, but
+they share one findings directory, `fuzz-findings/<group>/`, so a disagreement both find is filed
+once, and `max_open` counts the group's open tasks (a soft limit across runners: tiers running
+at the same time can each promote one, so it can be passed by one per concurrent tier). They
+must agree on what decides a finding's
+fate (target, build, paths, fix, upstream_bugs, max_open, priority): a campaign that differs from
+its group's reference (the campaign named after the group, else the first) is skipped, with a
+warning. So is one that joins a group under another name
+while findings exist under its own: give an existing campaign `group = <its name>`.
 
 A round, on a fresh worktree of the project's base branch in the project's image:
 
@@ -29,6 +42,18 @@ A round, on a fresh worktree of the project's base branch in the project's image
      `tasks/<project>/fuzz-findings/<campaign>/<hash>/` with `input.bin` and `finding.json`. With
      no TASK.md it is a record, not a task. While fewer than `max_open` findings are open tasks,
      the oldest queued one gets a TASK.md and a task.toml and becomes one.
+
+Triage. A filed task asks its agent to classify the input before fixing anything: a bug in what
+the task may change (fix it); a bug that also needs the spec or proofs changed, or in the
+harness itself (report the task broken, `spec_broken`, so that a person widens it instead of the
+agent working around its `paths`); or a bug in the upstream code (do not bend the spec to it).
+With `upstream_bugs` set, the task may add a report `<upstream_bugs>/<hash>.md` in the code repo.
+Once such a report is on the base branch and the finding's task is closed, the finding's state
+becomes `upstream_bug`: the same signature is never filed again, but the input is still rechecked
+every round and the finding becomes `gone` when it stops failing (fixed upstream, or a quirk
+toggle in the harness now steps around it).
+
+Finding states: `queued` → `filed` → (`upstream_bug` →) `gone`.
 
 What lasts: findings are in the config repo the moment they are found, so a restart, another
 host or a full disk loses none; `max_open` only paces when they become tasks. The corpus lives
@@ -58,7 +83,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import parse_duration
-from .configrepo import TASKS_DIR, ConfigRepo, Tree
+from .configrepo import TASKS_DIR, ConfigRepo, Tree, WriteConflict
 from .events import NOWHERE, Events
 from .gitutil import repo_url
 from .repocache import SharedRepo
@@ -91,14 +116,24 @@ class Campaign:
     paths: list[str] = field(default_factory=list)
     fix: str = DEFAULT_FIX
     priority: int = 70  # of the tasks it files: bugs before new work
+    upstream_bugs: str | None = None  # directory in the code repo for upstream-bug reports
+    group: str = ""  # campaigns of one group share findings (see "Groups"); "" is the name
+
+    def upstream_report(self, h: str) -> str | None:
+        return f"{self.upstream_bugs.rstrip('/')}/{h}.md" if self.upstream_bugs else None
 
     @property
     def key(self) -> str:
         return f"{self.project}/{self.name}"
 
     @property
+    def findings_key(self) -> str:
+        """The group's key: findings, their hashes and `max_open` are per group."""
+        return f"{self.project}/{self.group or self.name}"
+
+    @property
     def findings_dir(self) -> str:
-        return f"{TASKS_DIR}/{self.project}/{FINDINGS}/{self.name}"
+        return f"{TASKS_DIR}/{self.project}/{FINDINGS}/{self.group or self.name}"
 
 
 def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
@@ -125,9 +160,42 @@ def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
                     else float(c.get("minutes", 10)),
                     jobs=int(c.get("jobs", 8)), max_open=int(c.get("max_open", 3)),
                     paths=list(c.get("paths", [])), fix=str(c.get("fix", DEFAULT_FIX)),
-                    priority=int(c.get("priority", 70))))
+                    priority=int(c.get("priority", 70)),
+                    upstream_bugs=str(c["upstream_bugs"]) if c.get("upstream_bugs") else None,
+                    group=str(c.get("group", ""))))
             except (KeyError, TypeError, ValueError) as e:
                 log.warning("%s: bad campaign %s: %s", path, c.get("name", "?"), e)
+    return _check_groups(config, rev, out)
+
+
+# What the campaigns of one group must agree on: each reruns every finding of the group with its
+# own target, and whichever files a queued finding decides its task's paths and instructions.
+GROUP_SHARED = ("target", "build", "image", "prepare", "paths", "fix", "upstream_bugs", "max_open", "priority")
+
+
+def _check_groups(config: ConfigRepo, rev: str, campaigns: list[Campaign]) -> list[Campaign]:
+    """Drop, with a warning, a campaign that disagrees with its group's reference on GROUP_SHARED, or
+    that names a group other than itself while findings exist under its own name: they would be
+    orphaned (no longer rechecked, cancelled or counted) and their crashes filed again."""
+    # the reference of a group: the campaign named after it (an existing one keeps running when
+    # a misconfigured tier is added, wherever in the file), else the first
+    first: dict[str, Campaign] = {c.findings_key: c for c in campaigns if c.name == (c.group or c.name)}
+    out = []
+    for c in campaigns:
+        if c.group and c.group != c.name:
+            own = f"{TASKS_DIR}/{c.project}/{FINDINGS}/{c.name}/"
+            if config.git("ls-tree", "-r", "--name-only", rev, own).strip():
+                # not "move them": a finding's hash is of its group, and its directory is its task id
+                log.warning("campaign %s: group %r, but findings exist under %s; set group = %r to keep "
+                            "them. Skipped", c.key, c.group, own, c.name)
+                continue
+        ref = first.setdefault(c.findings_key, c)
+        diff = [k for k in GROUP_SHARED if getattr(c, k) != getattr(ref, k)]
+        if diff:
+            log.warning("campaign %s: group %s with %s, but its %s differ; skipped", c.key, c.findings_key,
+                        ref.name, ", ".join(diff))
+            continue
+        out.append(c)
     return out
 
 
@@ -165,7 +233,7 @@ def signature(output: str) -> str:
 
 
 def finding_hash(campaign: Campaign, sig: str) -> str:
-    return hashlib.sha256(f"{campaign.key}\n{sig}".encode()).hexdigest()[:12]
+    return hashlib.sha256(f"{campaign.findings_key}\n{sig}".encode()).hexdigest()[:12]
 
 
 # -- where commands run -------------------------------------------------------------------------
@@ -274,14 +342,19 @@ class Runner:
     def round(self, c: Campaign) -> list[str]:
         acts: list[str] = []
         sd = self.state_dir(c)
-        for d in ("corpus", "art", "inputs", "home"):
+        for d in ("corpus", "art", "inputs", "home", "pending"):
             (sd / d).mkdir(parents=True, exist_ok=True)
         with self.ev.span("fuzz-round", campaign=c.key) as end:
+            # The config tree first, then the code: a task closed in the tree is then closed on
+            # code at least this new, so a report merged with it is in the worktree. Read after
+            # the code, a task closed during the build would look closed without its report, and
+            # its crash would be filed again as a regression.
+            tree = self.config.load(self.config.fetch())
             repo = self.repo(c.repo)
             repo.fetch()
             wt = repo.add(sd / "work", f"origin/{c.base}")
             try:
-                acts = self._round(c, sd, wt.path, wt.git("rev-parse", "HEAD"), repo.path)
+                acts = self._round(c, sd, wt.path, wt.git("rev-parse", "HEAD"), repo.path, tree)
             finally:
                 repo.remove(wt)
                 state = {**self._state(c), "last_round": self.clock()}
@@ -291,7 +364,7 @@ class Runner:
             log.info("%s: %s", c.key, a)
         return acts
 
-    def _round(self, c: Campaign, sd: Path, work: Path, sha: str, git_dir: Path) -> list[str]:
+    def _round(self, c: Campaign, sd: Path, work: Path, sha: str, git_dir: Path, tree: Tree) -> list[str]:
         acts: list[str] = []
         box = self.make_sandbox(c.image, work, [work, git_dir, sd], c.jobs, sd / "home")
         target = str(work / c.target)
@@ -302,14 +375,30 @@ class Runner:
                     end["error"] = "build failed"
                     log.error("%s: %s failed (%s):\n%s", c.key, cmd, p.returncode, (p.stdout + p.stderr)[-3000:])
                     return [f"build failed at {sha[:10]}; no round"]
-        tree = self.config.load(self.config.fetch())
         known = self.findings(tree, c)
         changes: dict[str, bytes | None] = {}
 
-        # recheck what is open
-        with self.ev.span("fuzz-recheck", open=sum(1 for f in known if not f.closed)):
+        # findings documented as upstream bugs on the base branch. Only once their task (if any)
+        # is closed: rewriting finding.json changes an open task's spec, which would expire its
+        # lease or send its PR back.
+        for f in known:
+            report = c.upstream_report(f.hash)  # a regression h-rN has its own: h.md is about h
+            if (report and f.record.get("state") not in ("upstream_bug", "gone") and (f.closed or not f.is_task)
+                    and (work / report).is_file()):
+                f.record.update(state="upstream_bug", upstream_bug_at=_iso(self.clock()), upstream_bug_on=sha,
+                                upstream_report=report)
+                changes[f"{f.path}/finding.json"] = _json(f.record)
+                acts.append(f"{f.hash}: an upstream bug, reported in {report}; not filed again")
+
+        # recheck what is open, and what is an upstream bug (to notice when it stops failing)
+        def live(f: Finding) -> bool:
+            state = f.record.get("state")
+            return state != "gone" and (not f.closed or state == "upstream_bug")
+
+        to_cancel: list[Finding] = []  # after the write: a cancelled task always has its "gone" record
+        with self.ev.span("fuzz-recheck", open=sum(1 for f in known if live(f))):
             for f in known:
-                if f.closed or f.record.get("state") == "gone":
+                if not live(f):
                     continue
                 raw = self.config.read_file(tree.rev, f"{f.path}/input.bin")
                 if raw is None:
@@ -322,12 +411,8 @@ class Runner:
                 f.record.update(state="gone", gone_at=_iso(self.clock()), gone_on=sha)
                 changes[f"{f.path}/finding.json"] = _json(f.record)
                 acts.append(f"{f.hash}: no longer fails on {c.base} {sha[:10]}")
-                if f.is_task:
-                    try:
-                        self.cancel(f.path[len(TASKS_DIR) + 1:], f"fuzz: no longer fails on {c.base} {sha[:10]}")
-                        acts.append(f"{f.hash}: task cancelled")
-                    except ValueError as e:  # e.g. approved and merging: leave it be
-                        acts.append(f"{f.hash}: task left open ({e})")
+                if f.is_task and not f.closed:  # a closed one (an upstream bug's) has its record
+                    to_cancel.append(f)
 
         # fuzz
         art = sd / "art"
@@ -340,7 +425,8 @@ class Runner:
         with self.ev.span("fuzz-campaign", jobs=c.jobs, minutes=c.minutes) as end:
             p = box.run(cmd, c.minutes * 60 + 600)
             end["exit"] = p.returncode
-        crashes = sorted(a for a in art.iterdir() if a.name.startswith(ARTIFACTS))
+        # and the crashes of a round whose filing lost a race (below), triaged again on this tree
+        crashes = sorted(a for d in (art, sd / "pending") for a in d.iterdir() if a.name.startswith(ARTIFACTS))
 
         # triage
         seen = {f.hash: f for f in known}
@@ -357,6 +443,8 @@ class Runner:
                     continue
                 if h in seen:
                     f = seen[h]
+                    if f.record.get("state") == "upstream_bug":
+                        continue  # known and reported upstream: not ours to fix again
                     if f.record.get("state") == "gone" or f.closed:
                         # it was fixed, and fails again: a regression, filed anew
                         h = f"{h}-r{sum(1 for k in seen if k.startswith(h))}"
@@ -391,13 +479,33 @@ class Runner:
             f.record["filed_at"] = _iso(self.clock())
             changes[f"{f.path}/finding.json"] = _json(f.record)
             changes[f"{f.path}/TASK.md"] = task_md(c, f.hash, f.record).encode()
-            changes[f"{f.path}/task.toml"] = task_toml(c).encode()
+            changes[f"{f.path}/task.toml"] = task_toml(c, f.hash).encode()
             acts.append(f"{f.hash}: filed as task {f.path[len(TASKS_DIR) + 1:]}")
         if changes:
             msg = f"fuzz {c.key}: {len(new)} new finding(s), " \
                   f"{sum(1 for a in acts if 'filed as task' in a)} filed, {sum(1 for a in acts if 'no longer' in a)} gone"
-            with self.ev.span("fuzz-file"):
-                self.config.write(changes, msg)
+            if n := sum(1 for a in acts if "an upstream bug" in a):
+                msg += f", {n} upstream"
+            with self.ev.span("fuzz-file") as end:
+                try:
+                    # base: never overwrite what another writer (a tier of the same group, another
+                    # runner) changed since this round read the tree
+                    self.config.write(changes, msg, base=tree.rev)
+                except WriteConflict as e:
+                    end["conflict"] = str(e)
+                    for a in crashes:
+                        if a.parent == art:
+                            shutil.copyfile(a, sd / "pending" / a.name)
+                    return acts + [f"filing lost a race ({e}); nothing written, the crashes are triaged "
+                                   "again next round"]
+        for a in (sd / "pending").iterdir():
+            a.unlink()
+        for f in to_cancel:
+            try:
+                self.cancel(f.path[len(TASKS_DIR) + 1:], f"fuzz: no longer fails on {c.base} {sha[:10]}")
+                acts.append(f"{f.hash}: task cancelled")
+            except ValueError as e:  # e.g. approved and merging: leave it be
+                acts.append(f"{f.hash}: task left open ({e})")
         state = self._state(c)
         state.update(last_sha=sha, last_artifacts=len(crashes), corpus=sum(1 for _ in (sd / "corpus").iterdir()))
         (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")
@@ -405,6 +513,17 @@ class Runner:
 
 
 def task_md(c: Campaign, h: str, rec: dict) -> str:
+    report = c.upstream_report(h)
+    upstream = (f"""Write a report to `{report}`: the minimal reproducer (this input, or a smaller one),
+   what the upstream code does with it and where (`file.c:LINE`), what the format's normative
+   rule says instead, and why this is upstream's fault. If the differential harness must get
+   past it to keep fuzzing, add a quirk toggle for it where the project keeps them (with its
+   entry in the project's deviation ledger, if it has one) instead of changing the normative
+   spec. Once the report is on `{c.base}`, the fuzz runner files this signature no more, and
+   keeps rechecking the input to notice when it stops failing.""" if report else
+                """Do not bend the spec or the oracle to match upstream. Report `spec_broken` with
+   `spec_issue.kind = "upstream_bug"`, the reproducer and the upstream `file.c:LINE` as the
+   evidence, so that a person decides how the project records it.""")
     return f"""# Fuzz finding `{h}`: {rec['signature']}
 
 The `{c.name}` fuzz campaign found an input that makes `{c.target}` fail: `input.bin` in this
@@ -417,19 +536,37 @@ It printed:
 {rec['output']}
 ```
 
-{c.fix}
+## First, classify it
+
+Before changing anything, find out whose fault the failure is, and say which in the summary,
+with the evidence (the upstream `file.c:LINE`, the spec clause, the oracle line):
+
+1. **A bug in what this task may change** (`oracle_bug`). {c.fix}
+2. **The spec (or the proofs) are wrong too** (`spec_and_oracle_bug`): fixing it properly needs
+   files outside this task's `paths`. Do not work around the `paths`. Report
+   `"outcome": "spec_broken"` with `spec_issue.kind = "spec_mismatch"`, listing in
+   `suggested_fix` every spec and proof file that must change and how. A person widens the task.
+3. **Upstream is wrong** (`upstream_c_bug`): the upstream C code violates the format's normative
+   rule. Never change the normative spec to match it; whether the oracle follows upstream is up
+   to the project (above). {upstream}
+4. **The harness is wrong** (`harness_bug`): the fuzz harness compares the wrong things, or
+   mishandles the input. If its files are outside this task's `paths`, report `spec_broken` with
+   `spec_issue.kind = "paths_too_narrow"`, naming the harness file and the fix.
 
 ## Done when
 
-- `{c.target} input.bin` exits 0 on your branch, and the project's checks pass.
+- `{c.target} input.bin` exits 0 on your branch, and the project's checks pass; or, for an
+  upstream bug, the report above is written (and the input passes if you added a quirk toggle);
+  or you reported `spec_broken`.
 
 The fuzz runner reruns this input on `{c.base}` after every round and cancels this task if the
 input stops failing there (fixed by another change).
 """
 
 
-def task_toml(c: Campaign) -> str:
-    paths = ", ".join(json.dumps(p) for p in c.paths)
+def task_toml(c: Campaign, h: str = "") -> str:
+    report = c.upstream_report(h) if h else None
+    paths = ", ".join(json.dumps(p) for p in [*c.paths, *([report] if report and report not in c.paths else [])])
     return f"# Filed by the fuzz runner (campaign {c.key}).\npriority = {c.priority}\npaths = [{paths}]\n"
 
 

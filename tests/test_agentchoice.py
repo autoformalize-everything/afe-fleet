@@ -56,6 +56,20 @@ def test_flags_appended_to_the_agent_command(tmp_path):
     assert cli_args(AgentChoice(), ["--model", "{model}"], ["--effort", "{effort}"]) == []
 
 
+def test_subagent_tools_are_denied_unless_allowed(tmp_path):
+    from afe_fleet.agent import SUBAGENT_TOOLS, claude_args
+    choice = AgentChoice("claude-sonnet-5-5", "high")
+    assert claude_args(AgentConfig(), choice) == [
+        "--disallowedTools", *SUBAGENT_TOOLS, "--model", "claude-sonnet-5-5", "--effort", "high"]
+    assert "Agent" in SUBAGENT_TOOLS
+    assert claude_args(AgentConfig(subagents=True), choice) == [
+        "--model", "claude-sonnet-5-5", "--effort", "high"]
+    p = tmp_path / "h.toml"
+    p.write_text("[agent]\nsubagents = true\n")
+    assert HostConfig.load("x", p).agent.subagents is True
+    assert HostConfig.load("x", tmp_path / "missing.toml").agent.subagents is False
+
+
 def test_host_config_and_cli_overrides(tmp_path):
     p = tmp_path / "h.toml"
     p.write_text('[agent]\nmodel = "sonnet-5.5"\n[agent.review]\neffort = "max"\n')
@@ -110,5 +124,6 @@ def test_worker_uses_the_built_in_defaults(world, tmp_path):
     assert a.run_once() and b.run_once()
     work_argv, review_argv = [json.loads(line) for line in log.read_text().splitlines()]
     assert work_argv[-2:] == ["--model", "claude-opus-5-5"]
+    assert "--disallowedTools" in work_argv and "Agent" in work_argv  # no subagents by default
     assert review_argv[-2:] == ["--model", "claude-sonnet-5-5"]
     assert status(world, "demo/a").last["agent"] == {"model": "claude-sonnet-5-5", "effort": None}

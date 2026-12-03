@@ -132,6 +132,9 @@ def cmd_worker(args) -> int:
                                  allowance=host.spare_allowance, usage=usage)
         log.info("claiming only with spare %s capacity: used < %g × elapsed + %g × (1 − elapsed) + %g in every "
                  "window", host.agent.cli, host.spare_capacity, host.spare_ease_in, host.spare_allowance)
+    else:
+        log.warning("no [worker] spare_capacity: this worker claims until the %s subscription is spent, "
+                    "whatever else uses the account", host.agent.cli)
 
     def make(slot: int) -> Worker:
         coord, cfg = _coord(loaded, host.worker_id, home / f"slot-{slot}")
