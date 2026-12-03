@@ -239,3 +239,43 @@ def test_a_report_for_a_queued_finding_marks_it_without_filing(world, tmp_path, 
     runner.round(c)
     assert finding(world, d)["state"] == "upstream_bug"
     assert f"{d}/TASK.md" not in files(world)
+
+
+def test_campaigns_of_one_group_share_findings(world, tmp_path, monkeypatch):
+    """Two tiers of one harness: a bug both find is filed once, and max_open counts the group."""
+    ctl, cfg, runner, small, _ = setup(world, tmp_path, monkeypatch, max_open=1, extra='group = "dec"')
+    target = small.target
+    edit_repo(world.config_repo, {"tasks/demo/fuzz.toml": f'''
+[[campaign]]
+name = "dec"
+build = ["sh", "-c", "true"]
+target = "{target}"
+every = "1h"
+minutes = 1
+jobs = 2
+max_open = 1
+paths = ["src/*"]
+
+[[campaign]]
+name = "dec-large"
+group = "dec"
+build = ["sh", "-c", "true"]
+target = "{target}"
+flags = ["-max_len=150000"]
+every = "2h"
+minutes = 1
+jobs = 2
+max_open = 1
+paths = ["src/*"]
+'''})
+    small, large = sorted(load_campaigns(cfg, cfg.fetch()), key=lambda c: c.name)
+    assert small.findings_dir == large.findings_dir == "tasks/demo/fuzz-findings/dec"
+    assert runner.state_dir(small) != runner.state_dir(large)  # each tier keeps its own corpus
+    (ctl / "crashes").write_text("BUG1")
+    assert sum("filed as task" in a for a in runner.round(small)) == 1
+    (ctl / "crashes").write_text("BUG1x BUG2")
+    acts = runner.round(large)
+    assert [a for a in acts if "new finding" in a] and all("BUG1" not in a for a in acts if "new finding" in a)
+    assert not [a for a in acts if "filed as task" in a]  # the group already has max_open = 1 open
+    assert len({n.rsplit("/", 1)[0] for n in files(world)}) == 2
+    assert "-max_len=150000" in (ctl / "fuzzed").read_text()

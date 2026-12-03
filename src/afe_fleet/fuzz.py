@@ -17,6 +17,12 @@ in `tasks/<project>/fuzz.toml` (outside every task's directory, so it changes no
     paths = ["projects/bzip2/oracle/Bzip2/Oracle/*", "projects/bzip2/tests/vectors/*"]
     fix = "Fix the oracle. Add input.bin to tests/vectors with libbz2's verdict."
     upstream_bugs = "projects/bzip2/docs/upstream-bugs"   # optional, see "Triage" below
+    group = "decompress"  # optional, default the name: campaigns of one group share findings
+
+Groups. Tiers of one harness (small inputs often, large ones rarely, with different flags) are
+campaigns with the same target and the same `group`: each keeps its own corpus and schedule, but
+they share one findings directory, `fuzz-findings/<group>/`, so a disagreement both find is filed
+once, and `max_open` counts the group's open tasks.
 
 A round, on a fresh worktree of the project's base branch in the project's image:
 
@@ -105,6 +111,7 @@ class Campaign:
     fix: str = DEFAULT_FIX
     priority: int = 70  # of the tasks it files: bugs before new work
     upstream_bugs: str | None = None  # directory in the code repo for upstream-bug reports
+    group: str = ""  # campaigns of one group share findings (see "Groups"); "" is the name
 
     def upstream_report(self, h: str) -> str | None:
         return f"{self.upstream_bugs.rstrip('/')}/{h}.md" if self.upstream_bugs else None
@@ -114,8 +121,13 @@ class Campaign:
         return f"{self.project}/{self.name}"
 
     @property
+    def findings_key(self) -> str:
+        """The group's key: findings, their hashes and `max_open` are per group."""
+        return f"{self.project}/{self.group or self.name}"
+
+    @property
     def findings_dir(self) -> str:
-        return f"{TASKS_DIR}/{self.project}/{FINDINGS}/{self.name}"
+        return f"{TASKS_DIR}/{self.project}/{FINDINGS}/{self.group or self.name}"
 
 
 def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
@@ -143,7 +155,8 @@ def load_campaigns(config: ConfigRepo, rev: str) -> list[Campaign]:
                     jobs=int(c.get("jobs", 8)), max_open=int(c.get("max_open", 3)),
                     paths=list(c.get("paths", [])), fix=str(c.get("fix", DEFAULT_FIX)),
                     priority=int(c.get("priority", 70)),
-                    upstream_bugs=str(c["upstream_bugs"]) if c.get("upstream_bugs") else None))
+                    upstream_bugs=str(c["upstream_bugs"]) if c.get("upstream_bugs") else None,
+                    group=str(c.get("group", ""))))
             except (KeyError, TypeError, ValueError) as e:
                 log.warning("%s: bad campaign %s: %s", path, c.get("name", "?"), e)
     return out
@@ -183,7 +196,7 @@ def signature(output: str) -> str:
 
 
 def finding_hash(campaign: Campaign, sig: str) -> str:
-    return hashlib.sha256(f"{campaign.key}\n{sig}".encode()).hexdigest()[:12]
+    return hashlib.sha256(f"{campaign.findings_key}\n{sig}".encode()).hexdigest()[:12]
 
 
 # -- where commands run -------------------------------------------------------------------------
