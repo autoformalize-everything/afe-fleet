@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import json
 import pytest
 from conftest import FakeForge, World, edit_repo, git
 
@@ -273,3 +274,58 @@ def test_admin_deletes_branches_of_merged_and_superseded_prs_but_not_open_ones(w
     assert "demo/a: deleted branch task/demo/a/e3 of merged PR #2" in acts
     assert branches() == ""
     assert not any("deleted branch" in x for x in admin.sweep())  # idempotent
+
+
+
+def test_task_files_are_the_regular_files_of_the_task_directory(world, tmp_path):
+    """Names git would quote, the executable bit; no symlink, record or subdirectory."""
+    import os
+
+    from afe_fleet.configrepo import ConfigRepo
+    seed = world.config_repo.with_name(world.config_repo.name + "-seed")
+    d = seed / "tasks/demo/a"
+    (d / "caf\u00e9 \"q\".txt").write_bytes(b"\xff\x00")
+    (d / "two\nlines").write_text("n")
+    (d / "run.sh").write_text("#!/bin/sh\n")
+    (d / "run.sh").chmod(0o755)
+    os.symlink("TASK.md", d / "link")
+    (d / "data").mkdir()
+    (d / "data/x").write_text("x")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "files", cwd=seed)
+    git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    cfg = ConfigRepo(str(world.config_repo), tmp_path / "c.git")
+    rev = cfg.fetch()
+    files = cfg.task_files(rev, "demo/a")
+    assert set(files) == {"TASK.md", "caf\u00e9 \"q\".txt", "two\nlines", "run.sh"}
+    assert files["caf\u00e9 \"q\".txt"].data == b"\xff\x00" and files["run.sh"].executable
+    assert not files["TASK.md"].executable
+    edit_repo(world.config_repo, {"tasks/demo/a/done.json": "{}\n"})
+    assert "done.json" not in cfg.task_files(cfg.fetch(), "demo/a")  # not part of the task
+    assert cfg.task_files(rev, "demo/nope") == {}
+
+
+def test_the_agent_gets_every_file_of_the_task_directory(world, tmp_path):
+    """A fuzz finding's TASK.md points at input.bin beside it. TASK.md is given as it is, the
+    worker's task.json wins over a task's own, and the attempt's logs keep only those two."""
+    seed = world.config_repo.with_name(world.config_repo.name + "-seed")
+    edit_repo(world.config_repo, {"tasks/demo/a/notes.txt": "n\n", "tasks/demo/a/data/extra.txt": "x\n",
+                                  "tasks/demo/a/task.json": "{}\n"})
+    task_md = (seed / "tasks/demo/a/TASK.md").read_bytes() + b"latin-1: \xe9\n"
+    (seed / "tasks/demo/a/TASK.md").write_bytes(task_md)
+    (seed / "tasks/demo/a/input.bin").write_bytes(b"\x00crash\xff")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "binary", cwd=seed)
+    git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    log = tmp_path / "task.log"
+    alice = make_worker(world, "alice", "work", FakeForge())
+    alice.host.agent.env["FAKE_AGENT_TASK_LOG"] = str(log)
+    assert alice.run_once()
+    seen = {k: v if v == "<dir>" else bytes.fromhex(v) for k, v in json.loads(log.read_text().splitlines()[0]).items()}
+    assert seen["input.bin"] == b"\x00crash\xff" and seen["notes.txt"] == b"n\n"
+    assert seen["TASK.md"] == task_md  # byte for byte
+    meta = json.loads(seen["task.json"])
+    assert meta["task"] == "demo/a" and set(meta["files"]) == {"TASK.md", "notes.txt", "input.bin"}
+    assert "data" not in seen
+    (attempt,) = (alice.state / "logs" / "demo_a").iterdir()
+    assert sorted(p.name for p in (attempt / "task").iterdir()) == ["TASK.md", "task.json"]

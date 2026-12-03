@@ -37,6 +37,11 @@ def commit(msg):
     subprocess.run(["git", "commit", "-q", "-m", msg], cwd=work, check=True)
 
 
+if os.environ.get("FAKE_AGENT_TASK_LOG"):  # lets tests see the task files the agent got
+    task = Path(os.environ["AFE_TASK"])
+    with open(os.environ["FAKE_AGENT_TASK_LOG"], "a") as f:
+        f.write(json.dumps({p.name: p.read_bytes().hex() if p.is_file() else "<dir>"
+                            for p in sorted(task.iterdir())}) + "\n")
 if os.environ.get("FAKE_AGENT_ARGV_LOG"):  # lets tests see the flags the worker passed
     with open(os.environ["FAKE_AGENT_ARGV_LOG"], "a") as f:
         f.write(json.dumps(sys.argv[1:]) + "\n")
