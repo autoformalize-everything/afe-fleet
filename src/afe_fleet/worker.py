@@ -431,8 +431,11 @@ class Worker:
                        self.fleet.name, identity=(wt.git.name, wt.git.email), prepare=td.project.get("prepare"))
 
     def _write_task_files(self, ws: Workspace, lease: Lease, td: TaskDef, rev: str, kind: str) -> None:
-        text = self.loaded.config.task_text(rev, td.id) if rev else ""  # per-slot ConfigRepo
-        (ws.task / "TASK.md").write_text(text)
+        config = self.loaded.config  # per-slot ConfigRepo
+        # the whole directory, so the agent finds what TASK.md refers to (a fuzz finding's input.bin)
+        for name, raw in (config.task_files(rev, td.id) if rev else {}).items():
+            (ws.task / name).write_bytes(raw)
+        (ws.task / "TASK.md").write_text(config.task_text(rev, td.id) if rev else "")
         (ws.task / "task.json").write_text(json.dumps({
             "task": td.id, "kind": kind, "epoch": lease.epoch, "project": td.project, "meta": td.meta,
             "status": lease.status.to_json()}, indent=2))

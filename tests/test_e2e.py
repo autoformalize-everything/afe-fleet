@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import json
 import pytest
 from conftest import FakeForge, World, edit_repo, git
 
@@ -273,3 +274,16 @@ def test_admin_deletes_branches_of_merged_and_superseded_prs_but_not_open_ones(w
     assert "demo/a: deleted branch task/demo/a/e3 of merged PR #2" in acts
     assert branches() == ""
     assert not any("deleted branch" in x for x in admin.sweep())  # idempotent
+
+
+def test_the_agent_gets_every_file_of_the_task_directory(world, tmp_path):
+    """A fuzz finding's TASK.md points at input.bin beside it; a subdirectory (a child task, or data) stays out."""
+    edit_repo(world.config_repo, {"tasks/demo/a/input.bin": "\x00crash", "tasks/demo/a/notes.txt": "n\n",
+                                  "tasks/demo/a/data/extra.txt": "x\n"})
+    log = tmp_path / "task.log"
+    alice = make_worker(world, "alice", "work", FakeForge())
+    alice.host.agent.env["FAKE_AGENT_TASK_LOG"] = str(log)
+    assert alice.run_once()
+    seen = json.loads(log.read_text().splitlines()[0])
+    assert bytes.fromhex(seen["input.bin"]) == b"\x00crash" and "notes.txt" in seen
+    assert "data" not in seen and "TASK.md" in seen and "task.json" in seen

@@ -191,6 +191,17 @@ class ConfigRepo:
         raw = self.read_file(rev, f"{TASKS_DIR}/{task}/TASK.md")
         return raw.decode(errors="replace") if raw else ""
 
+    def task_files(self, rev: str, task: str) -> dict[str, bytes]:
+        """The files directly in the task's directory, by name: not its subdirectories, which are
+        tasks of their own. A fuzz finding's input.bin and finding.json are among them."""
+        out = {}
+        listing = self.git("ls-tree", "--format=%(objecttype) %(path)", rev, f"{TASKS_DIR}/{task}/")
+        for line in listing.splitlines():
+            kind, _, path = line.partition(" ")
+            if kind == "blob" and (raw := self.read_file(rev, path)) is not None:
+                out[path.rsplit("/", 1)[-1]] = raw
+        return out
+
     # -- admin writes ------------------------------------------------------------------------
 
     def write(self, changes: dict[str, bytes | None], message: str, tries: int = 10,
