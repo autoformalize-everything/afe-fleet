@@ -152,14 +152,15 @@ def out_of_scope(git, base_ref: str, patterns: list[str]) -> list[str]:
 
 def archive_attempt(ws: Workspace, task_logs: Path, name: str) -> Path | None:
     """Keeps what an attempt leaves for later reading, before its directory goes:
-    `<task_logs>/<UTC time>-<name>/` with the agent's transcript (its JSONL output), the task
-    files it was given, what it wrote in `out/`, and Codex's own session files. JSON Lines are
-    gzipped. Never raises: losing a log must not lose the attempt."""
+    `<task_logs>/<UTC time>-<name>/` with the agent's transcript (its JSONL output), the TASK.md
+    and task.json it was given (the task's other files are in the config repo, by the blob ids
+    task.json lists: not copied into every attempt's logs), what it wrote in `out/`, and Codex's
+    own session files. JSON Lines are gzipped. Never raises: losing a log must not lose the attempt."""
     dest = task_logs / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{name}"
     try:
         files = [(ws.transcript, "transcript.jsonl")]
-        for sub in ("task", "out"):
-            files += [(p, f"{sub}/{p.relative_to(ws.root / sub)}") for p in sorted((ws.root / sub).rglob("*"))]
+        files += [(ws.task / name, f"task/{name}") for name in ("TASK.md", "task.json")]
+        files += [(p, f"out/{p.relative_to(ws.out)}") for p in sorted(ws.out.rglob("*"))]
         sessions = ws.root / "codex-home" / "sessions"
         files += [(p, f"codex-sessions/{p.relative_to(sessions)}") for p in sorted(sessions.rglob("*"))]
         files = [(src, rel) for src, rel in files if src.is_file()]
@@ -431,14 +432,20 @@ class Worker:
                        self.fleet.name, identity=(wt.git.name, wt.git.email), prepare=td.project.get("prepare"))
 
     def _write_task_files(self, ws: Workspace, lease: Lease, td: TaskDef, rev: str, kind: str) -> None:
-        config = self.loaded.config  # per-slot ConfigRepo
-        # the whole directory, so the agent finds what TASK.md refers to (a fuzz finding's input.bin)
-        for name, raw in (config.task_files(rev, td.id) if rev else {}).items():
-            (ws.task / name).write_bytes(raw)
-        (ws.task / "TASK.md").write_text(config.task_text(rev, td.id) if rev else "")
+        # the task's files as they are, so the agent finds what TASK.md refers to (a fuzz finding's
+        # input.bin); task.json is the worker's own
+        files = self.loaded.config.task_files(rev, td.id) if rev else {}  # per-slot ConfigRepo
+        if files.pop("task.json", None):
+            log.warning("%s: the task's own task.json is not given to the agent: the worker writes its own", td.id)
+        for name, f in files.items():
+            (ws.task / name).write_bytes(f.data)
+            if f.executable:
+                (ws.task / name).chmod(0o755)
+        if "TASK.md" not in files:
+            (ws.task / "TASK.md").write_bytes(b"")
         (ws.task / "task.json").write_text(json.dumps({
             "task": td.id, "kind": kind, "epoch": lease.epoch, "project": td.project, "meta": td.meta,
-            "status": lease.status.to_json()}, indent=2))
+            "status": lease.status.to_json(), "files": {name: f.blob for name, f in files.items()}}, indent=2))
 
     # -- work ----------------------------------------------------------------------------------
 

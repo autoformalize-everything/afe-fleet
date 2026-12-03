@@ -23,9 +23,11 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from . import agentchoice
 from .gitutil import Git, GitError
@@ -76,6 +78,12 @@ class Tree:
     def closed(self) -> set[str]:
         """Tasks nobody may claim again."""
         return self.done | self.cancelled
+
+
+class TaskFile(NamedTuple):
+    blob: str  # its git object id: the archive names it rather than keeping a copy
+    executable: bool
+    data: bytes
 
 
 class ConfigRepo:
@@ -191,15 +199,21 @@ class ConfigRepo:
         raw = self.read_file(rev, f"{TASKS_DIR}/{task}/TASK.md")
         return raw.decode(errors="replace") if raw else ""
 
-    def task_files(self, rev: str, task: str) -> dict[str, bytes]:
-        """The files directly in the task's directory, by name: not its subdirectories, which are
-        tasks of their own. A fuzz finding's input.bin and finding.json are among them."""
+    def task_files(self, rev: str, task: str) -> dict[str, TaskFile]:
+        """The regular files directly in the task's directory, by name, a fuzz finding's input.bin
+        and finding.json among them. Not its subdirectories (tasks of their own, or their data),
+        symlinks, or its done/cancelled record, which is not part of the task."""
+        p = self.git.run("ls-tree", "-z", f"{rev}:{TASKS_DIR}/{task}", input=b"")  # -z: names unquoted
+        if p.returncode != 0:
+            return {}
         out = {}
-        listing = self.git("ls-tree", "--format=%(objecttype) %(path)", rev, f"{TASKS_DIR}/{task}/")
-        for line in listing.splitlines():
-            kind, _, path = line.partition(" ")
-            if kind == "blob" and (raw := self.read_file(rev, path)) is not None:
-                out[path.rsplit("/", 1)[-1]] = raw
+        for entry in filter(None, p.stdout.split(b"\0")):
+            meta, _, raw_name = entry.partition(b"\t")
+            mode, _kind, blob = meta.decode().split(" ")
+            name = os.fsdecode(raw_name)
+            if mode in ("100644", "100755") and name not in RECORDS.values():
+                data = self.git.run("cat-file", "blob", blob, input=b"", check=True).stdout
+                out[name] = TaskFile(blob, mode == "100755", data)
         return out
 
     # -- admin writes ------------------------------------------------------------------------
