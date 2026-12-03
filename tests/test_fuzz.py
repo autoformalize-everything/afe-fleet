@@ -410,3 +410,27 @@ def test_a_task_closed_during_the_build_is_not_filed_again(world, tmp_path, monk
     # the next round sees both, and marks it an upstream bug
     acts = runner.round(c)
     assert any(f"{h}: an upstream bug" in a for a in acts) and not any("new finding" in a for a in acts)
+
+
+def test_the_runner_picks_up_a_campaign_added_while_it_runs(world, tmp_path, monkeypatch):
+    """Without a filter, each pass reloads the campaigns; with one, only the named run."""
+    import threading
+    ctl, cfg, runner, c, _ = setup(world, tmp_path, monkeypatch)
+    toml = git("show", "main:tasks/demo/fuzz.toml", cwd=world.config_repo)
+    ran = []
+
+    class OnePass(threading.Event):
+        def wait(self, timeout=None):  # the pause between passes: end after the first
+            self.set()
+            return True
+
+    monkeypatch.setattr(runner, "round", lambda camp: ran.append(camp.key) or [])
+    runner.run_forever(OnePass())
+    assert ran == ["demo/dec"]
+    edit_repo(world.config_repo, {"tasks/demo/fuzz.toml": toml + "\n" + toml.replace('name = "dec"', 'name = "dec2"')})
+    ran.clear()
+    runner.run_forever(OnePass())
+    assert ran == ["demo/dec", "demo/dec2"]  # round is stubbed, so dec is still due
+    ran.clear()
+    runner.run_forever(OnePass(), {"dec2"})
+    assert ran == ["demo/dec2"]

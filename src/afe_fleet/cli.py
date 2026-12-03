@@ -294,9 +294,11 @@ def cmd_fuzz(args) -> int:
                 print(f"{c.key}: {a}")
         return 0
     stop = threading.Event()
-    log.info("fuzz runner for %s", ", ".join(c.key for c in chosen))
+    log.info("fuzz runner for %s%s", ", ".join(c.key for c in chosen),
+             "" if wanted else ", and any campaign added later")
     try:
-        runner.run_forever(stop, {c.key for c in chosen})
+        # no --campaign: every campaign of each round's config, so one pushed later runs too
+        runner.run_forever(stop, wanted or None)
     except KeyboardInterrupt:
         stop.set()
     return 0
