@@ -329,3 +329,24 @@ def test_the_agent_gets_every_file_of_the_task_directory(world, tmp_path):
     assert "data" not in seen
     (attempt,) = (alice.state / "logs" / "demo_a").iterdir()
     assert sorted(p.name for p in (attempt / "task").iterdir()) == ["TASK.md", "task.json"]
+
+
+def test_human_merge_task_is_approved_but_left_for_a_person(world):
+    forge = FakeForge()
+    alice = make_worker(world, "alice", "work", forge)
+    bob = make_worker(world, "bob", "approve", forge)
+    admin = make_admin(world, forge)
+    edit_repo(world.config_repo, {"tasks/demo/a/task.toml": 'merge = "human"\n'})
+
+    assert alice.run_once() and bob.run_once()
+    pr = status(world, "demo/a").core.pr
+    assert status(world, "demo/a").core.need is Need.MERGE
+    assert "demo/a: approved; left for a person to merge" in admin.sweep()
+    assert forge.prs[pr["number"]]["state"] == "open"
+    assert any("a person reviews and merges it" in c for c in forge.prs[pr["number"]].get("comments", []))
+    assert not any("demo/a" in a for a in admin.sweep())  # announced once, still not merged
+    assert forge.prs[pr["number"]]["state"] == "open"
+
+    forge.prs[pr["number"]]["state"], forge.prs[pr["number"]]["merge_sha"] = "merged", pr["head_sha"]
+    assert "demo/a: PR merged; accepted" in admin.sweep()
+    assert status(world, "demo/a").core.need is Need.DONE

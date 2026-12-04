@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 
 from .access import AccessRequests
 from .config import Loaded
-from .configrepo import ConfigRepo, Tree, record_path
+from .configrepo import ConfigRepo, TaskDef, Tree, record_path
 from .coord import AdminCoord, AdminView, GitAdmin, ServerAdmin, blocked_on_spec
 from .events import NOWHERE
 from .forge import Forge, ForgeError, pr_key
@@ -50,6 +50,7 @@ class Timers:
     lease: dict[str, tuple[object, float]] = field(default_factory=dict)  # task -> (rev, first seen)
     ci: dict[str, tuple[str, float]] = field(default_factory=dict)  # task -> (head sha, first pending)
     blocked: set[tuple] = field(default_factory=set)  # (task, epoch, spec) already announced
+    held: set[tuple] = field(default_factory=set)  # (task, head sha) announced as left to a person
     last_sweep: float | None = None
 
 
@@ -184,7 +185,7 @@ class Admin:
                 if self._write(v, Rework(), {"outcome": "rework", "reason": "spec-changed"}):
                     return [f"{task}: task definition changed after the PR; rework"]
                 return []
-            return self._pr(v, pr)
+            return self._pr(v, pr, td)
 
         # -- done / cancelled --------------------------------------------------------------------
         if core.need in TERMINAL and git:
@@ -266,7 +267,7 @@ class Admin:
                 acts.append(f"{v.task}: closed superseded PR #{other['number']}")
         return acts
 
-    def _pr(self, v: AdminView, pr: dict) -> list[str]:
+    def _pr(self, v: AdminView, pr: dict, td: TaskDef | None = None) -> list[str]:
         task, core = v.task, v.status.core
         info = getattr(self, "_pr_info", {}).pop(pr_key(pr), None) or self.forge.pr_state(pr)
         if info["state"] == "merged":
@@ -302,6 +303,14 @@ class Admin:
             if info["checks"] == "pending" or info.get("mergeable") is None:
                 return []
         self.t.ci.pop(task, None)
+        if td is not None and td.meta.get("merge") == "human":
+            # approved and green, but a person merges it; the merge is picked up above
+            if (task, info["head_sha"]) in self.t.held:
+                return []
+            self.t.held.add((task, info["head_sha"]))
+            self.forge.comment(pr, "Approved, and the checks pass. This task's `merge = \"human\"`: "
+                                   "the fleet will not merge it; a person reviews and merges it.")
+            return [f"{task}: approved; left for a person to merge"]
         if self.forge.merge(pr, info["head_sha"]):
             if self._write(v, Accept(), {"outcome": "accepted", "merged_sha": info["head_sha"]}):
                 return [f"{task}: merged and accepted"]

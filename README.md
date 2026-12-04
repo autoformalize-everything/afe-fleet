@@ -89,7 +89,7 @@ fleet.toml
 tasks/<project>/project.toml      repo, base, image, verify, prepare, paths (nearest one above a task applies)
 tasks/<task-id>/TASK.md           the task; a task is a directory with TASK.md and none below it
 tasks/<task-id>/task.toml         optional: deps = [...], kinds = ["work", "review"], priority,
-                                  verify = [...], paths = [...], [agent] model/effort
+                                  verify = [...], paths = [...], merge = "human", [agent] model/effort
 tasks/<task-id>/done.json         written by the admin when the task is accepted
 tasks/<task-id>/cancelled.json    written by the admin when the task is cancelled
 ```
