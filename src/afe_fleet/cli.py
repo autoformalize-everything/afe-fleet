@@ -77,7 +77,7 @@ def _admin_coord(loaded: Loaded, store: str = "lock.git"):
 # -- worker ------------------------------------------------------------------------------------
 
 def cmd_worker(args) -> int:
-    from .worker import Worker, run_slots
+    from .worker import LimitPause, Worker, run_slots
     loaded = load(args.source)
     forge = _forge(args)
     gh_user = args.gh_user
@@ -136,6 +136,8 @@ def cmd_worker(args) -> int:
         log.warning("no [worker] spare_capacity: this worker claims until the %s subscription is spent, "
                     "whatever else uses the account", host.agent.cli)
 
+    pause = LimitPause()  # one per process: a usage limit stops every slot's claims
+
     def make(slot: int) -> Worker:
         coord, cfg = _coord(loaded, host.worker_id, home / f"slot-{slot}")
         w = Worker(replace(loaded, config=cfg), host, coord, forge, slot=slot, slot_dir=home / f"slot-{slot}")
@@ -143,6 +145,7 @@ def cmd_worker(args) -> int:
         w.usage = usage
         w.maintain = maintain
         w.capacity = capacity
+        w.pause = pause
         if args.once:
             w.idle = 0
         return w

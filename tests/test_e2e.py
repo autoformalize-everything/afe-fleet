@@ -350,3 +350,37 @@ def test_human_merge_task_is_approved_but_left_for_a_person(world):
     forge.prs[pr["number"]]["state"], forge.prs[pr["number"]]["merge_sha"] = "merged", pr["head_sha"]
     assert "demo/a: PR merged; accepted" in admin.sweep()
     assert status(world, "demo/a").core.need is Need.DONE
+
+
+@pytest.mark.parametrize("kind", ["review", "work"])
+def test_usage_limit_pauses_claims_until_the_reported_reset(world, monkeypatch, kind):
+    """A refused attempt (Claude Code's rejected rate_limit_event, then its synthetic 429) is
+    released once, and the worker claims nothing until the event's resetsAt, read from the
+    event, not the message."""
+    import time as _time
+    from afe_fleet.agent import rejected_until
+    from afe_fleet.worker import LimitPause
+    resets = int(_time.time()) + 3600
+    monkeypatch.setenv("FAKE_AGENT_RESETS_AT", str(resets))
+    forge = FakeForge()
+    if kind == "review":
+        assert make_worker(world, "alice", "work", forge).run_once()
+    bob = make_worker(world, "bob", "limit", forge)
+    assert bob.run_once()
+    st = status(world, "demo/a")
+    if kind == "review":
+        assert st.core.need is Need.REVIEW and st.core.lease is None
+        assert st.last["outcome"] == "abstain" and "usage limit" in st.last["summary"]
+    else:
+        assert st.core.need is Need.WORK and st.core.lease is None
+        assert st.last["debug"]["kind"] == "usage_limit"
+        assert bob.infra_failures == 0
+    assert bob.pause.until == resets + LimitPause.MARGIN
+    epoch = st.core.epoch
+    bob.stop.set()  # the pause would wait an hour; stopped, it returns without claiming
+    assert not bob.run_once()
+    assert status(world, "demo/a").core.epoch == epoch
+    # the time comes from the event's fields; an allowed event sets nothing
+    assert rejected_until({"status": "allowed", "resetsAt": 5}) is None
+    assert rejected_until({"status": "allowed_warning", "unifiedWindows": {
+        "seven_day": {"status": "rejected", "resetsAt": 7}, "five_hour": {"status": "rejected", "resetsAt": 9}}}) == 9

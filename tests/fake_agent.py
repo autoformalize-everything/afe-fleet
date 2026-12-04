@@ -14,6 +14,8 @@ FAKE_AGENT selects the behaviour:
   spec_broken_bare     change nothing; result.json spec_broken without a spec_issue
   spec_broken_partial  write wrong.txt, commit, result.json spec_broken (verify fails)
   spec_broken_scope    as spec_broken_partial; a repair turn removes wrong.txt
+  limit        the subscription refuses: a rejected rate_limit_event (resetsAt from
+               FAKE_AGENT_RESETS_AT) and the synthetic 429 result, as Claude Code sends them
 """
 
 import json
@@ -56,6 +58,18 @@ for line in sys.stdin:
     turn += 1
     if mode == "hang":
         time.sleep(3600)
+    if mode == "limit":
+        resets = int(os.environ.get("FAKE_AGENT_RESETS_AT", "0"))
+        emit({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": resets, "rateLimitType": "five_hour",
+            "unifiedWindows": {"five_hour": {"utilization": 1, "resetsAt": resets, "status": "rejected"},
+                               "seven_day": {"utilization": 0.5, "resetsAt": resets + 86400,
+                                             "status": "allowed"}}}})
+        emit({"type": "assistant", "message": {"model": "<synthetic>", "content": [
+            {"type": "text", "text": "You've hit your 5-hour limit"}]}})
+        emit({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+              "result": "You've hit your 5-hour limit", "num_turns": turn})
+        continue
     if mode in ("work", "uncommitted"):
         (work / "solution.txt").write_text("ok\n")
         with (work / "attempts.txt").open("a") as f:  # every attempt changes something
