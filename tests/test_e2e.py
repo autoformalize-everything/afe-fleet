@@ -350,3 +350,62 @@ def test_human_merge_task_is_approved_but_left_for_a_person(world):
     forge.prs[pr["number"]]["state"], forge.prs[pr["number"]]["merge_sha"] = "merged", pr["head_sha"]
     assert "demo/a: PR merged; accepted" in admin.sweep()
     assert status(world, "demo/a").core.need is Need.DONE
+
+
+@pytest.mark.parametrize("kind", ["review", "work"])
+def test_usage_limit_pauses_claims_until_the_reported_reset(world, monkeypatch, kind):
+    """A refused attempt (Claude Code's rejected rate_limit_event, then its synthetic 429) is
+    released once, and the worker claims nothing until the event's resetsAt, read from the
+    event, not the message."""
+    import time as _time
+    from afe_fleet.agent import rejected_until
+    from afe_fleet.worker import LimitPause
+    resets = int(_time.time()) + 3600
+    monkeypatch.setenv("FAKE_AGENT_RESETS_AT", str(resets))
+    forge = FakeForge()
+    if kind == "review":
+        assert make_worker(world, "alice", "work", forge).run_once()
+    bob = make_worker(world, "bob", "limit", forge)
+    assert bob.run_once()
+    st = status(world, "demo/a")
+    if kind == "review":
+        assert st.core.need is Need.REVIEW and st.core.lease is None
+        assert st.last["outcome"] == "abstain" and "usage limit" in st.last["summary"]
+    else:  # released, not failed: the limit is not the task's fault
+        assert st.core.need is Need.WORK and st.core.lease is None and st.core.strikes == 0
+        assert st.last["outcome"] == "released" and st.last["debug"]["kind"] == "usage_limit"
+        assert bob.infra_failures == 0
+    assert bob.pause.until == resets + LimitPause.MARGIN
+    epoch = st.core.epoch
+    assert not bob.run_once()  # paused: no claim, and back to run_forever's capped idle at once
+    assert bob.idle_reason == "usage-limit" and 0 < bob.idle <= 120
+    assert status(world, "demo/a").core.epoch == epoch
+    # the time comes from the event's fields; an allowed event sets nothing
+    assert rejected_until({"status": "allowed", "resetsAt": 5}) is None
+    assert rejected_until({"status": "allowed_warning", "unifiedWindows": {
+        "seven_day": {"status": "rejected", "resetsAt": 7}, "five_hour": {"status": "rejected", "resetsAt": 9}}}) == 9
+
+
+def test_usage_limit_after_committing_is_a_draft_not_a_success(world, monkeypatch):
+    """Work the agent committed before the limit refused it is reported as partial (a draft PR),
+    even when verify passes on it: the agent never finished."""
+    import time as _time
+    monkeypatch.setenv("FAKE_AGENT_RESETS_AT", str(int(_time.time()) + 3600))
+    forge = FakeForge()
+    bob = make_worker(world, "bob", "limit_after_work", forge)
+    assert bob.run_once()
+    st = status(world, "demo/a")
+    assert st.core.need is Need.WORK and st.core.pr is not None and st.core.strikes == 0
+    assert st.last["outcome"] == "partial"
+    assert forge.prs[st.core.pr["number"]].get("draft") is True
+
+
+def test_usage_limit_without_a_reset_time_pauses_a_fixed_while(world, monkeypatch):
+    from afe_fleet.agent import UNKNOWN_RESET, rejected_until
+    monkeypatch.setenv("FAKE_AGENT_RESETS_AT", "")
+    bob = make_worker(world, "bob", "limit", FakeForge())
+    before = __import__("time").time()
+    assert bob.run_once()
+    assert bob.pause.until >= before + UNKNOWN_RESET
+    assert rejected_until({"status": "rejected"}, now=100.0) == 100.0 + UNKNOWN_RESET
+

@@ -115,6 +115,32 @@ class AgentRun:
     turns: int = 0
     verify: Verify | None = None
     errors: list[str] = field(default_factory=list)
+    # the subscription refused the agent (a `rate_limit_event` with status "rejected"): when the
+    # spent window resets, epoch seconds; the worker claims nothing before then
+    limited_until: float | None = None
+
+
+UNKNOWN_RESET = 600.0  # seconds to pause after a refusal that gives no reset time
+
+
+def rejected_until(info: dict, now: float | None = None) -> float | None:
+    """When the rate limit in a Claude `rate_limit_event`'s `rate_limit_info` lifts, if it was
+    refused (`status: "rejected"`, overall or in a window): the latest `resetsAt` among the
+    refused windows, epoch seconds, read from the event, never from the message text; a refusal
+    that gives no reset time lifts `UNKNOWN_RESET` seconds after `now`. None while requests are
+    allowed."""
+    times = []
+    refused = info.get("status") == "rejected"
+    if refused:
+        times.append(info.get("resetsAt"))
+    for w in (info.get("unifiedWindows") or {}).values():
+        if isinstance(w, dict) and w.get("status") == "rejected":
+            refused = True
+            times.append(w.get("resetsAt"))
+    nums = [float(t) for t in times if isinstance(t, (int, float)) and not isinstance(t, bool)]
+    if nums:
+        return max(nums)
+    return (time.time() if now is None else now) + UNKNOWN_RESET if refused else None
 
 
 class Runtime:
@@ -476,8 +502,13 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
                 if msg.get("type") == "system" and msg.get("subtype") == "init":
                     run.session_id = msg.get("session_id") or run.session_id
                 claude_tool_events(ev, msg)
-                if msg.get("type") == "rate_limit_event" and rt.usage is not None:
-                    rt.usage.observe(parse_claude_stream(msg.get("rate_limit_info") or {}, time.time()), "stream")
+                if msg.get("type") == "rate_limit_event":
+                    info = msg.get("rate_limit_info") or {}
+                    if rt.usage is not None:
+                        rt.usage.observe(parse_claude_stream(info, time.time()), "stream")
+                    until = rejected_until(info)
+                    if until is not None:
+                        run.limited_until = max(run.limited_until or 0.0, until)
                 if msg.get("type") == "result":
                     ev.end("turn", cost=msg.get("total_cost_usd"), error=bool(msg.get("is_error")),
                            tokens=_claude_tokens(msg.get("usage")))
@@ -515,7 +546,8 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
                 with ev.span("verify") as end:
                     run.verify = verify()
                     end["ok"] = run.verify.ok
-                if run.verify.ok or run.verify.final or repairs <= 0 or wrapped:
+                # a refused agent answers every repair turn with the same refusal
+                if run.verify.ok or run.verify.final or repairs <= 0 or wrapped or run.limited_until is not None:
                     proc.stdin.close()
                 else:
                     repairs -= 1

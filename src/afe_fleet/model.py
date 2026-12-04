@@ -60,22 +60,24 @@ class Verdict(str, Enum):
 
 @dataclass(frozen=True)
 class Outcome:
-    kind: str  # "success" | "part" | "failure"
+    # "release": the attempt could not run, through no fault of the task (the agent's usage limit):
+    # the lease ends with no strike, and the task is as it was
+    kind: str  # "success" | "part" | "failure" | "release"
     pr: Any = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ("success", "part", "failure"):
+        if self.kind not in ("success", "part", "failure", "release"):
             raise ValueError(f"bad outcome kind {self.kind!r}")
-        if (self.kind == "failure") != (self.pr is None):
-            raise ValueError("success/part carry a PR, failure does not")
+        if (self.kind in ("failure", "release")) != (self.pr is None):
+            raise ValueError("success/part carry a PR, failure/release do not")
 
     def to_json(self) -> Any:
-        return "failure" if self.kind == "failure" else {self.kind: {"pr": self.pr}}
+        return self.kind if self.kind in ("failure", "release") else {self.kind: {"pr": self.pr}}
 
     @staticmethod
     def from_json(j: Any) -> Outcome:
-        if j == "failure":
-            return Outcome("failure")
+        if j in ("failure", "release"):
+            return Outcome(j)
         (kind, body), = j.items()
         return Outcome(kind, body["pr"])
 
@@ -83,6 +85,7 @@ class Outcome:
 SUCCESS = "success"
 PARTIAL = "part"
 FAILURE = "failure"
+RELEASE = "release"
 
 
 @dataclass(frozen=True)
@@ -159,6 +162,8 @@ def step(t: Core, ev: Event) -> Core | None:
                     return replace(t, lease=None, need=Need.REVIEW, pr=o.pr, author=w)
                 if o.kind == PARTIAL:
                     return replace(t, lease=None, pr=o.pr)
+                if o.kind == RELEASE:
+                    return replace(t, lease=None)
                 return replace(t, lease=None, strikes=t.strikes + 1)
         case Review(w, e, v):
             if t.lease == w and t.epoch == e and t.need is Need.REVIEW:

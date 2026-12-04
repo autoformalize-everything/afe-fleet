@@ -14,6 +14,11 @@ FAKE_AGENT selects the behaviour:
   spec_broken_bare     change nothing; result.json spec_broken without a spec_issue
   spec_broken_partial  write wrong.txt, commit, result.json spec_broken (verify fails)
   spec_broken_scope    as spec_broken_partial; a repair turn removes wrong.txt
+  limit        the subscription refuses: a rejected rate_limit_event (resetsAt from
+               FAKE_AGENT_RESETS_AT; none if it is empty) and the synthetic 429 result, as
+               Claude Code sends them
+  limit_after_work  write solution.txt and commit it, then the subscription refuses
+  limit_spec_broken  result.json spec_broken with a well-formed spec_issue, then the subscription refuses
 """
 
 import json
@@ -56,6 +61,30 @@ for line in sys.stdin:
     turn += 1
     if mode == "hang":
         time.sleep(3600)
+    if mode in ("limit", "limit_after_work", "limit_spec_broken"):
+        if mode == "limit_spec_broken":
+            (out / "result.json").write_text(json.dumps({
+                "outcome": "spec_broken", "summary": "the task cannot be done as written",
+                "spec_issue": {"kind": "paths_too_narrow", "evidence": "TASK.md:1 needs spec/X.lean",
+                               "suggested_fix": "add spec/X.lean to paths"}}))
+        if mode == "limit_after_work":
+            (work / "solution.txt").write_text("ok\n")
+            commit("solve, then hit the limit")
+        raw = os.environ.get("FAKE_AGENT_RESETS_AT", "0")
+        resets = int(raw) if raw else None
+        info = {"status": "rejected", "rateLimitType": "five_hour",
+                "unifiedWindows": {"five_hour": {"utilization": 1, "status": "rejected"},
+                                   "seven_day": {"utilization": 0.5, "status": "allowed"}}}
+        if resets is not None:
+            info["resetsAt"] = resets
+            info["unifiedWindows"]["five_hour"]["resetsAt"] = resets
+            info["unifiedWindows"]["seven_day"]["resetsAt"] = resets + 86400
+        emit({"type": "rate_limit_event", "rate_limit_info": info})
+        emit({"type": "assistant", "message": {"model": "<synthetic>", "content": [
+            {"type": "text", "text": "You've hit your 5-hour limit"}]}})
+        emit({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+              "result": "You've hit your 5-hour limit", "num_turns": turn})
+        continue
     if mode in ("work", "uncommitted"):
         (work / "solution.txt").write_text("ok\n")
         with (work / "attempts.txt").open("a") as f:  # every attempt changes something

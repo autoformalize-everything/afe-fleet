@@ -23,6 +23,7 @@ import shutil
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import agentchoice
@@ -203,6 +204,34 @@ class Journal:
         self.path.unlink(missing_ok=True)
 
 
+class LimitPause:
+    """When the agent's subscription next allows requests, shared by a process's slots: an
+    attempt the subscription refused (`AgentRun.limited_until`) sets it from the reset time in
+    the refusal, and `run_once` claims nothing before then."""
+
+    MARGIN = 30.0  # seconds after the reported reset, for clock skew
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.until = 0.0
+
+    def hit(self, until: float) -> bool:
+        """Pause until `until` (+ margin); True if that extends the pause."""
+        with self._lock:
+            if until + self.MARGIN <= self.until:
+                return False
+            self.until = until + self.MARGIN
+            return True
+
+    def remaining(self, now: float) -> float:
+        with self._lock:
+            return max(0.0, self.until - now)
+
+
+def _utc(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
 class Worker:
     def __init__(self, loaded: Loaded, host: HostConfig, coord: Coord, forge: Forge, *, slot: int = 0,
                  state_dir: Path | None = None, slot_dir: Path | None = None):
@@ -229,6 +258,7 @@ class Worker:
         self.infra_failures = 0
         self.maintain = None  # called before every claim: config reload, self-update, ...
         self.capacity = None  # capacity.SpareCapacity: claim only with spare subscription capacity
+        self.pause = LimitPause()  # shared by the process's slots: no claims while the limit is spent
         self.usage = None  # capacity.Usage: the agent CLI's subscription usage, shared by the slots
         self._spare: bool | None = None
         self.events_log: EventLog | None = None  # the process's event log (events.py); None: none
@@ -281,6 +311,13 @@ class Worker:
         if self.maintain is not None and self.maintain() is False:
             self.idle_reason = "version"
             return False  # e.g. this version is too old to claim
+        wait = self.pause.remaining(time.time())
+        if wait > 0:
+            # the subscription refused an attempt: every claim before the reset would end the same
+            # way. Idle in run_forever's capped steps, so maintain() and the usage record keep running.
+            self.idle_reason = "usage-limit"
+            self.idle = min(self.idle, wait)
+            return False
         if self.infra_failures >= 2:
             log.warning("two infrastructure failures in a row; backing off before claiming again")
             self.infra_failures = 0
@@ -550,7 +587,11 @@ class Worker:
         # The agent says the task's definition is broken: hold the task for a person (coord.
         # blocked_on_spec) instead of retrying it. Never an infrastructure failure.
         issue = None if shutdown else spec_issue(result)
-        infra = issue is None and (run.reason == "error" or shutdown or (run.turns == 0 and not changed))
+        limited = run.limited_until is not None and not shutdown
+        if limited:
+            self._limit_hit(lease.task, run.limited_until)
+        infra = issue is None and (run.reason == "error" or shutdown or limited
+                                   or (run.turns == 0 and not changed))
         # `spec`: what the attempt was told to do, so that a later edit of the task is visible
         last = {"worker": self.worker_id, "summary": summary, "progress": (result or {}).get("progress"),
                 "spec": td.spec,
@@ -566,20 +607,31 @@ class Worker:
                           and (result or {}).get("outcome") == "success" and run.reason == "exit"
                           and isinstance(prev, dict) and prev.get("repo") == proj["repo"] and self._pr_open(prev))
         if not changed and not verified_as_is:
-            self.infra_failures = self.infra_failures + 1 if infra else 0
+            # the usage pause, not the infrastructure backoff, covers a refused attempt
+            self.infra_failures = self.infra_failures + 1 if infra and not limited else 0
             last.update(outcome="failure", debug={
-                "kind": "spec_broken" if issue else "infra" if infra else "task",
+                "kind": "spec_broken" if issue else "usage_limit" if limited else "infra" if infra else "task",
                 **({"spec_issue": issue} if issue else {}),
                 "detail": (result or {}).get("debug") or "; ".join(run.errors) or f"agent ended: {run.reason}",
                 "transcript_tail": self._tail(ws.transcript)})
+            # not the task's fault: release it without a strike, unless the agent first found the task's
+            # definition broken; that report stands, and holds the task for a person
+            if limited and not issue:
+                last["outcome"] = "released"
+                with ev.span("report", outcome="released"):
+                    self.coord.report(lease, Outcome("release"), last)
+                lease.extra["outcome"] = "released"
+                log.info("%s: released (usage limit)", lease.task)
+                return
             with ev.span("report", outcome="failure"):
                 self.coord.report(lease, Outcome("failure"), last)
             lease.extra["outcome"] = "failure"
             log.info("%s: failure (%s)", lease.task, run.reason)
             return
         self.infra_failures = 0
+        # refused by the usage limit mid-attempt: what it committed is a draft, whatever verify says
         success = (verify.ok and claimed not in ("failure", "partial", "spec_broken") and run.reason == "exit"
-                   and not shutdown)
+                   and not shutdown and not limited)
         push_url, owner = self.forge.push_target(proj["repo"], self.host.gh_user, self.host.push) \
             if "/" in proj["repo"] and not proj["repo"].startswith(("/", ".")) else (code_url, "")
         # A fix after review (or a continuation after a partial) updates the existing PR: push our
@@ -690,6 +742,10 @@ class Worker:
         verdict = {"approve": Verdict.APPROVE, "changes": Verdict.CHANGES}.get(review.get("verdict"),
                                                                               Verdict.ABSTAIN)
         summary = review.get("summary") or f"review ended without a verdict ({run.reason})"
+        if run.limited_until is not None and not lease.extra.get("shutdown"):  # (a review has no spec_issue)
+            self._limit_hit(lease.task, run.limited_until)
+            if verdict is Verdict.ABSTAIN:
+                summary = f"the subscription's usage limit refused the review; it resets {_utc(run.limited_until)}"
         if verdict is not Verdict.ABSTAIN:
             body = summary + "".join(f"\n\n`{c.get('path')}:{c.get('line')}`: {c.get('body')}"
                                      for c in review.get("comments", []) if isinstance(c, dict))
@@ -704,6 +760,11 @@ class Worker:
         log.info("%s: review %s at %s", lease.task, verdict.value, sha[:8])
 
     # -- helpers -------------------------------------------------------------------------------
+
+    def _limit_hit(self, task: str, until: float) -> None:
+        if self.pause.hit(until):
+            log.warning("%s: the subscription's usage limit refused the agent; not claiming until %s",
+                        task, _utc(until + LimitPause.MARGIN))
 
     def _pr_open(self, pr: dict) -> bool:
         try:

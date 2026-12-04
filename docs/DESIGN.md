@@ -52,6 +52,7 @@ stateDiagram-v2
 | `report(w, e, success pr)` | worker | holds lease, `need = work` | `need := review`, `pr`, `author := w`, lease released |
 | `report(w, e, partial pr)` | worker | same | `pr` recorded (draft), stays `work`, lease released |
 | `report(w, e, failure)` | worker | same | `strikes += 1`, lease released |
+| `report(w, e, release)` | worker | same | lease released (the attempt could not run: the agent's usage limit; no strike) |
 | `review(w, e, approve)` | worker | holds lease, `need = review` | `need := merge`, lease released |
 | `review(w, e, changes)` | worker | same | `need := work`, lease released |
 | `review(w, e, abstain)` | worker | same | lease released |
@@ -113,7 +114,7 @@ Firing it on a slow but living worker wastes that worker's effort and nothing el
 }
 ```
 
-- `last.outcome` is `success`, `partial` or `failure` for work leases (a `spec_broken` report is one of these, with `debug.kind = "spec_broken"`), and `approve`, `changes`, `abstain`, `expired` or `rework` otherwise. `success` and `partial` always carry `pr`; `partial` and `failure` always carry `debug` and `progress`.
+- `last.outcome` is `success`, `partial`, `failure` or `released` (the usage limit refused the agent before it changed anything) for work leases (a `spec_broken` report is one of these, with `debug.kind = "spec_broken"`), and `approve`, `changes`, `abstain`, `expired` or `rework` otherwise. `success` and `partial` always carry `pr`; `partial` and `failure` always carry `debug` and `progress`.
 - Timestamps are informational. No decision compares a timestamp written by one machine against another machine's clock.
 - `spec_rev` is the config-repo commit the attempt read its task and project files from. `spec` is the task's content hash at that commit (section 5, "Where decisions come from"); `pr.spec` is the one the PR was written against.
 - `nonce` distinguishes two processes that share a worker id (a restarted worker must not silently inherit the old process's lease).
