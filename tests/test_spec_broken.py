@@ -147,3 +147,17 @@ def test_status_md_fences_a_workers_evidence(world):
     assert not any("held" in a for a in admin.sweep())
     admin.t.blocked.clear()  # what a sweep with the task released leaves
     assert any("held" in a for a in admin.sweep())
+
+
+def test_spec_broken_then_the_usage_limit_keeps_the_spec_issue(world, monkeypatch):
+    """The agent found the task broken, then hit the limit: the spec report stands (holding the
+    task for a person), not a release that would drop it. The worker still pauses."""
+    import time
+    resets = int(time.time()) + 3600
+    monkeypatch.setenv("FAKE_AGENT_RESETS_AT", str(resets))
+    bob = make_worker(world, "bob", "limit_spec_broken", FakeForge())
+    assert bob.run_once()
+    st = status(world, "demo/a")
+    assert st.last["outcome"] == "failure" and st.last["debug"]["kind"] == "spec_broken"
+    assert blocked_on_spec(tree(world).tasks["demo/a"], st) is not None
+    assert bob.pause.until > resets

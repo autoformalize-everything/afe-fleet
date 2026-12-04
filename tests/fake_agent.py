@@ -18,6 +18,7 @@ FAKE_AGENT selects the behaviour:
                FAKE_AGENT_RESETS_AT; none if it is empty) and the synthetic 429 result, as
                Claude Code sends them
   limit_after_work  write solution.txt and commit it, then the subscription refuses
+  limit_spec_broken  result.json spec_broken with a well-formed spec_issue, then the subscription refuses
 """
 
 import json
@@ -60,7 +61,12 @@ for line in sys.stdin:
     turn += 1
     if mode == "hang":
         time.sleep(3600)
-    if mode in ("limit", "limit_after_work"):
+    if mode in ("limit", "limit_after_work", "limit_spec_broken"):
+        if mode == "limit_spec_broken":
+            (out / "result.json").write_text(json.dumps({
+                "outcome": "spec_broken", "summary": "the task cannot be done as written",
+                "spec_issue": {"kind": "paths_too_narrow", "evidence": "TASK.md:1 needs spec/X.lean",
+                               "suggested_fix": "add spec/X.lean to paths"}}))
         if mode == "limit_after_work":
             (work / "solution.txt").write_text("ok\n")
             commit("solve, then hit the limit")

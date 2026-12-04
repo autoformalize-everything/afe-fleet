@@ -614,7 +614,9 @@ class Worker:
                 **({"spec_issue": issue} if issue else {}),
                 "detail": (result or {}).get("debug") or "; ".join(run.errors) or f"agent ended: {run.reason}",
                 "transcript_tail": self._tail(ws.transcript)})
-            if limited:  # not the task's fault: release it without a strike
+            # not the task's fault: release it without a strike, unless the agent first found the task's
+            # definition broken; that report stands, and holds the task for a person
+            if limited and not issue:
                 last["outcome"] = "released"
                 with ev.span("report", outcome="released"):
                     self.coord.report(lease, Outcome("release"), last)
@@ -740,7 +742,7 @@ class Worker:
         verdict = {"approve": Verdict.APPROVE, "changes": Verdict.CHANGES}.get(review.get("verdict"),
                                                                               Verdict.ABSTAIN)
         summary = review.get("summary") or f"review ended without a verdict ({run.reason})"
-        if run.limited_until is not None and not lease.extra.get("shutdown"):
+        if run.limited_until is not None and not lease.extra.get("shutdown"):  # (a review has no spec_issue)
             self._limit_hit(lease.task, run.limited_until)
             if verdict is Verdict.ABSTAIN:
                 summary = f"the subscription's usage limit refused the review; it resets {_utc(run.limited_until)}"
