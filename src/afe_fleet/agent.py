@@ -120,19 +120,27 @@ class AgentRun:
     limited_until: float | None = None
 
 
-def rejected_until(info: dict) -> float | None:
+UNKNOWN_RESET = 600.0  # seconds to pause after a refusal that gives no reset time
+
+
+def rejected_until(info: dict, now: float | None = None) -> float | None:
     """When the rate limit in a Claude `rate_limit_event`'s `rate_limit_info` lifts, if it was
     refused (`status: "rejected"`, overall or in a window): the latest `resetsAt` among the
-    refused windows, epoch seconds. None while requests are allowed or when no reset time is
-    given; the time is read from the event, never from the message text."""
+    refused windows, epoch seconds, read from the event, never from the message text; a refusal
+    that gives no reset time lifts `UNKNOWN_RESET` seconds after `now`. None while requests are
+    allowed."""
     times = []
-    if info.get("status") == "rejected":
+    refused = info.get("status") == "rejected"
+    if refused:
         times.append(info.get("resetsAt"))
     for w in (info.get("unifiedWindows") or {}).values():
         if isinstance(w, dict) and w.get("status") == "rejected":
+            refused = True
             times.append(w.get("resetsAt"))
     nums = [float(t) for t in times if isinstance(t, (int, float)) and not isinstance(t, bool)]
-    return max(nums) if nums else None
+    if nums:
+        return max(nums)
+    return (time.time() if now is None else now) + UNKNOWN_RESET if refused else None
 
 
 class Runtime:
@@ -538,7 +546,8 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
                 with ev.span("verify") as end:
                     run.verify = verify()
                     end["ok"] = run.verify.ok
-                if run.verify.ok or run.verify.final or repairs <= 0 or wrapped:
+                # a refused agent answers every repair turn with the same refusal
+                if run.verify.ok or run.verify.final or repairs <= 0 or wrapped or run.limited_until is not None:
                     proc.stdin.close()
                 else:
                     repairs -= 1

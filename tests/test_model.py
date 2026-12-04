@@ -72,3 +72,12 @@ def test_outcome_validation():
         Outcome("success")
     with pytest.raises(ValueError):
         Outcome("failure", 3)
+
+
+def test_release_ends_the_lease_without_a_strike():
+    s = apply(Status.initial("x/y"), Claim("w", 0), meta={"nonce": "n"})
+    r = apply(s, Report("w", 1, Outcome("release")), last={"outcome": "released"})
+    assert r.lease is None and r.core.strikes == 0 and r.core.need is Need.WORK
+    assert Outcome.from_json(Outcome("release").to_json()) == Outcome("release")
+    with pytest.raises(ValueError):
+        Outcome("release", 3)

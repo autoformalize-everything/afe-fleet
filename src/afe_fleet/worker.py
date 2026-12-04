@@ -313,12 +313,11 @@ class Worker:
             return False  # e.g. this version is too old to claim
         wait = self.pause.remaining(time.time())
         if wait > 0:
-            # the subscription refused an attempt: every claim before the reset would end the same way
-            with self.ev.span("idle", reason="usage-limit", planned=wait):
-                self.stop.wait(wait)
-            if self.stop.is_set():
-                self.idle_reason = "usage-limit"
-                return False
+            # the subscription refused an attempt: every claim before the reset would end the same
+            # way. Idle in run_forever's capped steps, so maintain() and the usage record keep running.
+            self.idle_reason = "usage-limit"
+            self.idle = min(self.idle, wait)
+            return False
         if self.infra_failures >= 2:
             log.warning("two infrastructure failures in a row; backing off before claiming again")
             self.infra_failures = 0
@@ -615,14 +614,22 @@ class Worker:
                 **({"spec_issue": issue} if issue else {}),
                 "detail": (result or {}).get("debug") or "; ".join(run.errors) or f"agent ended: {run.reason}",
                 "transcript_tail": self._tail(ws.transcript)})
+            if limited:  # not the task's fault: release it without a strike
+                last["outcome"] = "released"
+                with ev.span("report", outcome="released"):
+                    self.coord.report(lease, Outcome("release"), last)
+                lease.extra["outcome"] = "released"
+                log.info("%s: released (usage limit)", lease.task)
+                return
             with ev.span("report", outcome="failure"):
                 self.coord.report(lease, Outcome("failure"), last)
             lease.extra["outcome"] = "failure"
             log.info("%s: failure (%s)", lease.task, run.reason)
             return
         self.infra_failures = 0
+        # refused by the usage limit mid-attempt: what it committed is a draft, whatever verify says
         success = (verify.ok and claimed not in ("failure", "partial", "spec_broken") and run.reason == "exit"
-                   and not shutdown)
+                   and not shutdown and not limited)
         push_url, owner = self.forge.push_target(proj["repo"], self.host.gh_user, self.host.push) \
             if "/" in proj["repo"] and not proj["repo"].startswith(("/", ".")) else (code_url, "")
         # A fix after review (or a continuation after a partial) updates the existing PR: push our

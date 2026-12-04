@@ -15,7 +15,9 @@ FAKE_AGENT selects the behaviour:
   spec_broken_partial  write wrong.txt, commit, result.json spec_broken (verify fails)
   spec_broken_scope    as spec_broken_partial; a repair turn removes wrong.txt
   limit        the subscription refuses: a rejected rate_limit_event (resetsAt from
-               FAKE_AGENT_RESETS_AT) and the synthetic 429 result, as Claude Code sends them
+               FAKE_AGENT_RESETS_AT; none if it is empty) and the synthetic 429 result, as
+               Claude Code sends them
+  limit_after_work  write solution.txt and commit it, then the subscription refuses
 """
 
 import json
@@ -58,13 +60,20 @@ for line in sys.stdin:
     turn += 1
     if mode == "hang":
         time.sleep(3600)
-    if mode == "limit":
-        resets = int(os.environ.get("FAKE_AGENT_RESETS_AT", "0"))
-        emit({"type": "rate_limit_event", "rate_limit_info": {
-            "status": "rejected", "resetsAt": resets, "rateLimitType": "five_hour",
-            "unifiedWindows": {"five_hour": {"utilization": 1, "resetsAt": resets, "status": "rejected"},
-                               "seven_day": {"utilization": 0.5, "resetsAt": resets + 86400,
-                                             "status": "allowed"}}}})
+    if mode in ("limit", "limit_after_work"):
+        if mode == "limit_after_work":
+            (work / "solution.txt").write_text("ok\n")
+            commit("solve, then hit the limit")
+        raw = os.environ.get("FAKE_AGENT_RESETS_AT", "0")
+        resets = int(raw) if raw else None
+        info = {"status": "rejected", "rateLimitType": "five_hour",
+                "unifiedWindows": {"five_hour": {"utilization": 1, "status": "rejected"},
+                                   "seven_day": {"utilization": 0.5, "status": "allowed"}}}
+        if resets is not None:
+            info["resetsAt"] = resets
+            info["unifiedWindows"]["five_hour"]["resetsAt"] = resets
+            info["unifiedWindows"]["seven_day"]["resetsAt"] = resets + 86400
+        emit({"type": "rate_limit_event", "rate_limit_info": info})
         emit({"type": "assistant", "message": {"model": "<synthetic>", "content": [
             {"type": "text", "text": "You've hit your 5-hour limit"}]}})
         emit({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,

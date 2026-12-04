@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .gitutil import Git, GitError
-from .model import (PARTIAL, SUCCESS, Accept, Cancel, Claim, Event, Expire, Heartbeat, Need, Report, Review,
+from .model import (PARTIAL, RELEASE, SUCCESS, Accept, Cancel, Claim, Event, Expire, Heartbeat, Need, Report, Review,
                     Rework, Verdict, event_from_json, event_to_json, step)
 from .status import Status, apply
 
@@ -57,6 +57,8 @@ def title(task: str, before: Status, ev: Event, after: Status, who: str) -> str:
                 return f"{w} finished {task}{on_pr}"
             if o.kind == PARTIAL:
                 return f"{w} made progress on {task}{on_pr}"
+            if o.kind == RELEASE:
+                return f"{w} released {task}: the agent could not run (usage limit)"
             return f"{w} failed on {task} (strike {after.core.strikes})"
         case Review(w, _, v):
             if v is Verdict.APPROVE:
