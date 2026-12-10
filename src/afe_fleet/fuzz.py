@@ -35,7 +35,9 @@ A round, on a fresh worktree of the project's base branch in the project's image
   1. Build the target (the project's `prepare` first).
   2. Recheck every open finding: run the target on its input. One that no longer fails is marked
      gone, and its task, if it has one, is cancelled ("fixed elsewhere").
-  3. Fuzz for `minutes` with `jobs` processes on the campaign's corpus.
+  3. Fuzz for `minutes` with `jobs` processes on the campaign's corpus. The inputs run (from
+     libFuzzer's last status line) and the seconds are logged, added to the campaign's totals in
+     its state.json, and put on the `fuzz-campaign` event; `afe-fleet fuzz stats` prints them.
   4. Reproduce each crash, read its signature (below), and keep one input per new signature,
      minimized by libFuzzer.
   5. File: every new finding is committed to the config repo at once, as
@@ -369,6 +371,32 @@ class Runner:
             log.info("%s: %s", c.key, a)
         return acts
 
+    def _count(self, c: Campaign, stats: tuple[int, int] | None) -> None:
+        """Add a round's fuzzing to the campaign's totals in state.json, and log both."""
+        if stats is None:
+            log.warning("%s: no libFuzzer status line in the fuzzing output; inputs not counted", c.key)
+            return
+        runs, secs = stats
+        state = self._state(c)
+        state.update(last_runs=runs, last_seconds=secs, runs=int(state.get("runs", 0)) + runs,
+                     fuzz_seconds=int(state.get("fuzz_seconds", 0)) + secs,
+                     rounds_counted=int(state.get("rounds_counted", 0)) + 1)
+        (self.state_dir(c) / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+        log.info("%s: fuzzed %s inputs in %ss (%s/s); %s in all since counting began (%s/s)", c.key,
+                 f"{runs:,}", secs, f"{rate(runs, secs):,}", f"{state['runs']:,}",
+                 f"{rate(state['runs'], state['fuzz_seconds']):,}")
+
+    def stats(self) -> list[dict]:
+        """Every campaign this runner has state for, with its counts (see `_count`)."""
+        out = []
+        for f in sorted(self.home.glob("*/*/state.json")):
+            try:
+                st = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            out.append({"campaign": f"{f.parent.parent.name}/{f.parent.name}", **st})
+        return out
+
     def _round(self, c: Campaign, sd: Path, work: Path, sha: str, git_dir: Path, tree: Tree) -> list[str]:
         acts: list[str] = []
         box = self.make_sandbox(c.image, work, [work, git_dir, sd], c.jobs, sd / "home")
@@ -430,6 +458,10 @@ class Runner:
         with self.ev.span("fuzz-campaign", jobs=c.jobs, minutes=c.minutes) as end:
             p = box.run(cmd, c.minutes * 60 + 600)
             end["exit"] = p.returncode
+            stats = fuzz_stats(p.stdout + "\n" + p.stderr)
+            if stats:
+                end["runs"], end["seconds"] = stats
+        self._count(c, stats)
         # and the crashes of a round whose filing lost a race (below), triaged again on this tree
         crashes = sorted(a for d in (art, sd / "pending") for a in d.iterdir() if a.name.startswith(ARTIFACTS))
 
@@ -515,6 +547,25 @@ class Runner:
         state.update(last_sha=sha, last_artifacts=len(crashes), corpus=sum(1 for _ in (sd / "corpus").iterdir()))
         (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")
         return acts
+
+
+# libFuzzer's status line in -fork mode, printed as each job is merged: the inputs run by every
+# job merged so far, and the seconds since it started. "#12054190: cov: 3 ft: 10 corp: 8
+# exec/s: 852226 oom/timeout/crash: 0/0/0 time: 8s job: 4 dft_time: 0"
+_FORK_STATUS = re.compile(r"^#(\d+): cov: .*\btime: (\d+)s\b", re.MULTILINE)
+
+
+def fuzz_stats(output: str) -> tuple[int, int] | None:
+    """(inputs run, seconds) from a -fork run's output: its last status line. Jobs still running
+    when it stopped are not in it, so this is a slight undercount; None without a status line."""
+    last = None
+    for last in _FORK_STATUS.finditer(output):
+        pass
+    return (int(last[1]), int(last[2])) if last else None
+
+
+def rate(runs: int, secs: int) -> int:
+    return runs // secs if secs else 0
 
 
 def task_md(c: Campaign, h: str, rec: dict) -> str:

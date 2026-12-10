@@ -271,6 +271,8 @@ def cmd_fuzz(args) -> int:
     from .fuzz import Runner, load_campaigns
     loaded = load(args.source)
     home = fleet_home(loaded.fleet.name) / "fuzz"
+    if getattr(args, "action", "run") == "stats":
+        return print_fuzz_stats(Runner(loaded.config, home, cancel=lambda task, reason: None).stats())
     try:
         held = hold_lock(home / "lock", f"the fuzz runner of fleet {loaded.fleet.name}")  # noqa: F841
     except AlreadyRunning as e:
@@ -311,6 +313,23 @@ def cmd_fuzz(args) -> int:
         runner.run_forever(stop, {c.key for c in chosen} if wanted else None)
     except KeyboardInterrupt:
         stop.set()
+    return 0
+
+
+def print_fuzz_stats(rows: list[dict]) -> int:
+    from .fuzz import rate
+    print(f"{'campaign':28} {'rounds':>6} {'inputs run':>16} {'hours':>8} {'exec/s':>9} {'last exec/s':>11} "
+          f"{'corpus':>7}")
+    total_runs = total_secs = 0
+    for r in rows:
+        runs, secs = int(r.get("runs", 0)), int(r.get("fuzz_seconds", 0))
+        total_runs, total_secs = total_runs + runs, total_secs + secs
+        print(f"{r['campaign']:28} {r.get('rounds_counted', 0):>6} {runs:>16,} {secs / 3600:>8.1f} "
+              f"{rate(runs, secs):>9,} {rate(int(r.get('last_runs', 0)), int(r.get('last_seconds', 0))):>11,} "
+              f"{r.get('corpus', 0):>7}")
+    print(f"{'total':28} {'':>6} {total_runs:>16,} {total_secs / 3600:>8.1f} {rate(total_runs, total_secs):>9,}")
+    print("Counted since the runner began reading libFuzzer's status lines; rounds before that are not "
+          "included. Hours are fuzzing time; exec/s is over all of a campaign's jobs together.")
     return 0
 
 
@@ -418,7 +437,8 @@ def parser() -> argparse.ArgumentParser:
     tl.add_argument("-o", "--output", default="afe-fleet-trace.json", help="where to write the Chrome trace")
 
     fz = sub.add_parser("fuzz", help="fuzz campaigns without a model, filing findings as tasks (fuzz.py)")
-    fz.add_argument("action", choices=["run"])
+    fz.add_argument("action", choices=["run", "stats"],
+                    help="run: the runner; stats: inputs fuzzed per campaign, from this host's runner state")
     fz.add_argument("source")
     fz.add_argument("--campaign", action="append",
                     help="only this campaign (name or project/name, matched at startup); repeatable. "

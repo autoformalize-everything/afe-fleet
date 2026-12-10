@@ -8,8 +8,9 @@ from dataclasses import replace
 
 from conftest import edit_repo, git
 
+from afe_fleet.cli import print_fuzz_stats
 from afe_fleet.configrepo import ConfigRepo
-from afe_fleet.fuzz import Runner, load_campaigns, signature, task_md, task_toml
+from afe_fleet.fuzz import Runner, fuzz_stats, load_campaigns, signature, task_md, task_toml
 from afe_fleet.repocache import SharedRepo
 
 # A libFuzzer stand-in. Fuzzing (-fork=...) writes the inputs listed in $FAKE_FUZZ/crashes as
@@ -26,6 +27,10 @@ if "fork" in opts:
     for i, c in enumerate(crashes):
         open(opts["artifact_prefix"] + f"crash-{i:03d}", "w").write(c)
     open(os.path.join(ctl, "fuzzed"), "a").write(" ".join(args) + "\n")
+    for runs, secs, job in ((1000, 2, 1), (3000, 4, 2)):  # libFuzzer's -fork status lines, on stderr
+        print(f"#{runs}: cov: 3 ft: 10 corp: 8 exec/s: {runs // secs} oom/timeout/crash: 0/0/0 time: {secs}s "
+              f"job: {job} dft_time: 0", file=sys.stderr)
+    print("INFO: fuzzed for 4 seconds, wrapping up soon", file=sys.stderr)
     sys.exit(0)
 data = open(files[0]).read()
 if "minimize_crash" in opts:
@@ -83,6 +88,29 @@ def test_signatures():
     c = signature("==7== ERROR: libFuzzer: deadly signal\n    #0 0x55 in __sanitizer_print_stack_trace\n"
                   "    #1 0x56 in fuzzer::PrintStackTrace()\n    #2 0x57 in bz_decode_block /src/d.c:9\n")
     assert c == "libFuzzer: deadly signal in bz_decode_block"
+
+
+def test_fuzz_stats_reads_the_last_fork_status_line():
+    out = ("INFO: -fork=2: fuzzing in separate process(s)\n"
+           "#1766269: cov: 0 ft: 0 corp: 0 exec/s: 883134 oom/timeout/crash: 0/0/0 time: 2s job: 1 dft_time: 0\n"
+           "  NEW_FUNC: 0x5903cecf8260 in LLVMFuzzerTestOneInput (t+0x6d260)\n"
+           "#12054190: cov: 3 ft: 10 corp: 8 exec/s: 852226 oom/timeout/crash: 0/0/0 time: 8s job: 4 dft_time: 0\n"
+           "INFO: fuzzed for 8 seconds, wrapping up soon\nINFO: exiting: 0 time: 8s\n")
+    assert fuzz_stats(out) == (12054190, 8)
+    assert fuzz_stats("==1==ERROR: libFuzzer: out-of-memory\n#0 0x55 in malloc\n") is None
+
+
+def test_a_round_counts_the_inputs_fuzzed(world, tmp_path, monkeypatch, capsys):
+    _, _, runner, c, _ = setup(world, tmp_path, monkeypatch)
+    runner.round(c)
+    runner.round(c)
+    st = json.loads((runner.state_dir(c) / "state.json").read_text())
+    assert (st["last_runs"], st["last_seconds"]) == (3000, 4)
+    assert (st["runs"], st["fuzz_seconds"], st["rounds_counted"]) == (6000, 8, 2)
+    assert "last_round" in st and "corpus" in st  # the rest of the state is kept
+    assert print_fuzz_stats(runner.stats()) == 0
+    (row,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("demo/dec")]
+    assert row.split()[1:6] == ["2", "6,000", "0.0", "750", "750"]
 
 
 def test_a_round_files_findings_and_paces_tasks(world, tmp_path, monkeypatch):
