@@ -35,7 +35,9 @@ A round, on a fresh worktree of the project's base branch in the project's image
   1. Build the target (the project's `prepare` first).
   2. Recheck every open finding: run the target on its input. One that no longer fails is marked
      gone, and its task, if it has one, is cancelled ("fixed elsewhere").
-  3. Fuzz for `minutes` with `jobs` processes on the campaign's corpus.
+  3. Fuzz for `minutes` with `jobs` processes on the campaign's corpus. The inputs run (from
+     libFuzzer's last status line) and the seconds are logged, added to the campaign's totals in
+     its state.json, and put on the `fuzz-campaign` event; `afe-fleet fuzz stats` prints them.
   4. Reproduce each crash, read its signature (below), and keep one input per new signature,
      minimized by libFuzzer.
   5. File: every new finding is committed to the config repo at once, as
@@ -266,8 +268,8 @@ class Sandbox:
             return subprocess.run(self.argv(cmd), cwd=self.workdir, capture_output=True, text=True,
                                   errors="replace", timeout=timeout, env=env)
         except subprocess.TimeoutExpired as e:
-            out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            return subprocess.CompletedProcess(cmd, 124, out, f"timed out after {timeout:.0f}s")
+            out, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
+            return subprocess.CompletedProcess(cmd, 124, out, f"{err}\ntimed out after {timeout:.0f}s")
 
 
 # -- the runner ---------------------------------------------------------------------------------
@@ -362,12 +364,28 @@ class Runner:
                 acts = self._round(c, sd, wt.path, wt.git("rev-parse", "HEAD"), repo.path, tree)
             finally:
                 repo.remove(wt)
-                state = {**self._state(c), "last_round": self.clock()}
-                (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+                write_state(sd, {**self._state(c), "last_round": self.clock()})
             end["actions"] = len(acts)
         for a in acts:
             log.info("%s: %s", c.key, a)
         return acts
+
+    def _count(self, c: Campaign, stats: tuple[int, int] | None, p: subprocess.CompletedProcess) -> None:
+        """Add a round's fuzzing to the campaign's totals in state.json, and log both. Done right
+        after fuzzing, so that a round that stops early (a lost filing race) is counted too."""
+        if stats is None:
+            log.warning("%s: no libFuzzer status line in the fuzzing output (exit %s); inputs not counted. "
+                        "It ended:\n%s", c.key, p.returncode, _tail(p.stdout + p.stderr, 30))
+            return
+        runs, secs = stats
+        state = self._state(c)
+        state.update(last_runs=runs, last_seconds=secs, runs=int(state.get("runs", 0)) + runs,
+                     fuzz_seconds=int(state.get("fuzz_seconds", 0)) + secs,
+                     rounds_counted=int(state.get("rounds_counted", 0)) + 1)
+        write_state(self.state_dir(c), state)
+        log.info("%s: fuzzed %s inputs in %ss (%s/s); %s in all since counting began (%s/s)", c.key,
+                 f"{runs:,}", secs, f"{rate(runs, secs):,}", f"{state['runs']:,}",
+                 f"{rate(state['runs'], state['fuzz_seconds']):,}")
 
     def _round(self, c: Campaign, sd: Path, work: Path, sha: str, git_dir: Path, tree: Tree) -> list[str]:
         acts: list[str] = []
@@ -430,6 +448,10 @@ class Runner:
         with self.ev.span("fuzz-campaign", jobs=c.jobs, minutes=c.minutes) as end:
             p = box.run(cmd, c.minutes * 60 + 600)
             end["exit"] = p.returncode
+            stats = fuzz_stats(p.stdout + "\n" + p.stderr)
+            if stats:
+                end["runs"], end["seconds"] = stats
+        self._count(c, stats, p)
         # and the crashes of a round whose filing lost a race (below), triaged again on this tree
         crashes = sorted(a for d in (art, sd / "pending") for a in d.iterdir() if a.name.startswith(ARTIFACTS))
 
@@ -513,8 +535,49 @@ class Runner:
                 acts.append(f"{f.hash}: task left open ({e})")
         state = self._state(c)
         state.update(last_sha=sha, last_artifacts=len(crashes), corpus=sum(1 for _ in (sd / "corpus").iterdir()))
-        (sd / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+        write_state(sd, state)
         return acts
+
+
+# libFuzzer's status line in -fork mode, printed as each job is merged: the inputs run by every
+# job merged so far, and the seconds since it started. "#12054190: cov: 3 ft: 10 corp: 8
+# exec/s: 852226 oom/timeout/crash: 0/0/0 time: 8s job: 4 dft_time: 0"
+_FORK_STATUS = re.compile(r"^#(\d+): cov: .*\btime: (\d+)s\b", re.MULTILINE)
+
+
+def fuzz_stats(output: str) -> tuple[int, int] | None:
+    """(inputs run, seconds) from a -fork run's output: its last status line. Jobs still running
+    when it stopped are not in it, so this is a slight undercount; None without a status line."""
+    last = None
+    for last in _FORK_STATUS.finditer(output):
+        pass
+    return (int(last[1]), int(last[2])) if last else None
+
+
+def rate(runs: int, secs: int) -> int:
+    return runs // secs if secs else 0
+
+
+def write_state(sd: Path, state: dict) -> None:
+    """Replace a campaign's state.json at once, so that a reader without the runner's lock
+    (`afe-fleet fuzz stats`), or a restart after a kill, never sees it half written."""
+    tmp = sd / "state.json.tmp"
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, sd / "state.json")
+
+
+def read_stats(home: Path) -> list[dict]:
+    """The state of every campaign under a runner's home, with its counts (see `Runner._count`),
+    each with its key as "campaign". Projects are one directory deep under tasks/, so a state
+    is at <home>/<project>/<campaign>/state.json."""
+    out = []
+    for f in sorted(home.glob("*/*/state.json")):
+        try:
+            st = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        out.append({**st, "campaign": f"{f.parent.parent.name}/{f.parent.name}"})
+    return out
 
 
 def task_md(c: Campaign, h: str, rec: dict) -> str:

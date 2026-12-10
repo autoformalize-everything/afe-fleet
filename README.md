@@ -291,6 +291,11 @@ signature is never filed again, and the input is rechecked each round until it s
 
     afe-fleet fuzz run autoformalize-everything/afe-tasks --once                 # one round now
     afe-fleet fuzz run autoformalize-everything/afe-tasks --import ~/old-corpus  # seed the corpus first
+    afe-fleet fuzz stats                                                         # inputs fuzzed, exec/s
+
+Each round logs how many inputs it fuzzed (from libFuzzer's last `-fork` status line) and at
+what rate, and adds them to the campaign's totals in its `state.json`. `afe-fleet fuzz stats`
+prints those totals per campaign, from this host's files only, beside a running runner.
 
 ### Codex as the agent
 
