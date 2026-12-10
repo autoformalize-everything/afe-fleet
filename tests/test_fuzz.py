@@ -10,7 +10,9 @@ from conftest import edit_repo, git
 
 from afe_fleet.cli import print_fuzz_stats
 from afe_fleet.configrepo import ConfigRepo
-from afe_fleet.fuzz import Runner, fuzz_stats, load_campaigns, signature, task_md, task_toml
+from afe_fleet.events import EventLog
+from afe_fleet.fuzz import Runner, Sandbox, fuzz_stats, load_campaigns, read_stats, signature, task_md, task_toml
+from afe_fleet.timeline import read_events
 from afe_fleet.repocache import SharedRepo
 
 # A libFuzzer stand-in. Fuzzing (-fork=...) writes the inputs listed in $FAKE_FUZZ/crashes as
@@ -27,7 +29,7 @@ if "fork" in opts:
     for i, c in enumerate(crashes):
         open(opts["artifact_prefix"] + f"crash-{i:03d}", "w").write(c)
     open(os.path.join(ctl, "fuzzed"), "a").write(" ".join(args) + "\n")
-    for runs, secs, job in ((1000, 2, 1), (3000, 4, 2)):  # libFuzzer's -fork status lines, on stderr
+    for runs, secs, job in ((1000, 2, 1), (3000, 4, 2)) * (not os.path.exists(os.path.join(ctl, "nostats"))):
         print(f"#{runs}: cov: 3 ft: 10 corp: 8 exec/s: {runs // secs} oom/timeout/crash: 0/0/0 time: {secs}s "
               f"job: {job} dft_time: 0", file=sys.stderr)
     print("INFO: fuzzed for 4 seconds, wrapping up soon", file=sys.stderr)
@@ -102,15 +104,73 @@ def test_fuzz_stats_reads_the_last_fork_status_line():
 
 def test_a_round_counts_the_inputs_fuzzed(world, tmp_path, monkeypatch, capsys):
     _, _, runner, c, _ = setup(world, tmp_path, monkeypatch)
+    runner.ev = EventLog(tmp_path / "events", "fuzz").bind("fuzz")
     runner.round(c)
     runner.round(c)
     st = json.loads((runner.state_dir(c) / "state.json").read_text())
     assert (st["last_runs"], st["last_seconds"]) == (3000, 4)
     assert (st["runs"], st["fuzz_seconds"], st["rounds_counted"]) == (6000, 8, 2)
     assert "last_round" in st and "corpus" in st  # the rest of the state is kept
-    assert print_fuzz_stats(runner.stats()) == 0
-    (row,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("demo/dec")]
+    assert not (runner.state_dir(c) / "state.json.tmp").exists()  # replaced at once
+    ends = [e for e in read_events(tmp_path / "events") if e["span"] == "fuzz-campaign" and e["ph"] == "E"]
+    assert [(e["runs"], e["seconds"]) for e in ends] == [(3000, 4), (3000, 4)]
+    assert print_fuzz_stats(read_stats(runner.home)) == 0
+    lines = capsys.readouterr().out.splitlines()
+    (row,) = [line for line in lines if line.startswith("demo/dec")]
     assert row.split()[1:6] == ["2", "6,000", "0.0", "750", "750"]
+    (total,) = [line for line in lines if line.startswith("total")]
+    assert total.split()[1:5] == ["2", "6,000", "0.0", "750"]
+
+
+def test_a_round_without_a_status_line_warns_and_keeps_the_totals(world, tmp_path, monkeypatch, caplog):
+    import logging
+    ctl, _, runner, c, _ = setup(world, tmp_path, monkeypatch)
+    runner.round(c)
+    (ctl / "nostats").write_text("")
+    with caplog.at_level(logging.WARNING, logger="afe_fleet.fuzz"):
+        runner.round(c)
+    (msg,) = [r.getMessage() for r in caplog.records if "no libFuzzer status line" in r.getMessage()]
+    assert "(exit 0)" in msg  # with how it ended, to tell why
+    st = json.loads((runner.state_dir(c) / "state.json").read_text())
+    assert (st["runs"], st["rounds_counted"]) == (3000, 1)
+
+
+def test_fuzz_stats_command(tmp_path, monkeypatch, capsys, caplog):
+    import logging
+
+    import pytest
+
+    from afe_fleet import cli
+    from afe_fleet.config import fleet_home, hold_lock
+    home = fleet_home("f1") / "fuzz"
+    for key, runs in (("demo/dec", 6000), ("other/dec", 10)):
+        (home / key).mkdir(parents=True)
+        (home / key / "state.json").write_text(json.dumps({"runs": runs, "fuzz_seconds": 8, "rounds_counted": 2}))
+    held = hold_lock(home / "lock", "a running fuzz runner")  # noqa: F841 - stats reads beside it
+    assert cli.main(["fuzz", "stats"]) == 0  # the only fleet with a fuzz runner, no source
+    out = capsys.readouterr().out
+    assert "demo/dec" in out and "other/dec" in out and "6,010" in out
+    assert cli.main(["fuzz", "stats", "--fleet", "f1", "--campaign", "demo/dec"]) == 0
+    out = capsys.readouterr().out
+    assert "demo/dec" in out and "other/dec" not in out
+    with caplog.at_level(logging.ERROR):
+        assert cli.main(["fuzz", "stats", "--campaign", "nope"]) == 2
+        (fleet_home("f2") / "fuzz").mkdir(parents=True)
+        assert cli.main(["fuzz", "stats"]) == 2
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["no state for campaign nope in fleet f1",
+                      "name the fleet with --fleet (fleets with a fuzz runner on this host: f1, f2)"]
+    for argv in (["fuzz", "stats", "--once"], ["fuzz", "stats", "src"], ["fuzz", "run", "--once"]):
+        with pytest.raises(SystemExit):  # run's flags are not stats's, and run needs a source
+            cli.parser().parse_args(argv)
+    assert cli.parser().parse_args(["fuzz", "run", "src", "--once"]).once
+
+
+def test_a_timed_out_command_keeps_its_stderr(tmp_path):
+    box = Sandbox(None, tmp_path, [], 1, tmp_path)
+    p = box.run(["sh", "-c", "echo out; echo err >&2; sleep 30"], 1)
+    assert p.returncode == 124 and "out" in p.stdout
+    assert "err" in p.stderr and "timed out after 1s" in p.stderr
 
 
 def test_a_round_files_findings_and_paces_tasks(world, tmp_path, monkeypatch):
@@ -376,6 +436,7 @@ def test_a_filing_that_lost_a_race_is_retriaged(world, tmp_path, monkeypatch):
     acts = runner.round(c)
     assert any("lost a race" in a for a in acts) and not files(world)
     assert calls[0]  # the round passed the tree it read as the base
+    assert json.loads((runner.state_dir(c) / "state.json").read_text())["runs"] == 3000  # its fuzzing counted
     (ctl / "crashes").write_text("")  # nothing new fuzzed: the kept crash is filed
     acts = runner.round(c)
     assert any("new finding: disagree BUG1" in a for a in acts)
@@ -461,7 +522,8 @@ def cmd_fuzz(world, monkeypatch, loaded=None, **opts):
 
     monkeypatch.setattr(fuzz, "Runner", StubRunner)
     monkeypatch.setattr(cli, "load", lambda source: loaded or world.loaded())
-    args = argparse.Namespace(**{"source": "x", "campaign": None, "once": False, "import_dir": None, **opts})
+    args = argparse.Namespace(**{"action": "run", "source": "x", "campaign": None, "once": False, "import_dir": None,
+                                 **opts})
     assert cli.cmd_fuzz(args) == 0
     return seen
 

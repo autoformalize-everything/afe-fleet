@@ -4,6 +4,8 @@
     afe-fleet admin run SOURCE [--once]        merge, expire, retire, grant access
     afe-fleet server run SOURCE [options]      the coordination server (server mode)
     afe-fleet status SOURCE                    task table
+    afe-fleet fuzz run SOURCE [--once]         fuzz campaigns, filing findings as tasks
+    afe-fleet fuzz stats [--fleet NAME]        inputs fuzzed and exec/s per campaign
     afe-fleet service install ROLE SOURCE      systemd user service, unique per fleet and role
     afe-fleet service uninstall ROLE SOURCE|FLEET
     afe-fleet service status ROLE SOURCE|FLEET
@@ -269,10 +271,10 @@ def cmd_fuzz(args) -> int:
 
     from .admin import Admin
     from .fuzz import Runner, load_campaigns
+    if args.action == "stats":
+        return cmd_fuzz_stats(args)
     loaded = load(args.source)
     home = fleet_home(loaded.fleet.name) / "fuzz"
-    if getattr(args, "action", "run") == "stats":
-        return print_fuzz_stats(Runner(loaded.config, home, cancel=lambda task, reason: None).stats())
     try:
         held = hold_lock(home / "lock", f"the fuzz runner of fleet {loaded.fleet.name}")  # noqa: F841
     except AlreadyRunning as e:
@@ -316,18 +318,38 @@ def cmd_fuzz(args) -> int:
     return 0
 
 
+def cmd_fuzz_stats(args) -> int:
+    """From this host's runner state only: no config repo, no network, no lock (a live runner
+    replaces each state.json at once)."""
+    from .config import data_home
+    from .fuzz import read_stats
+    fleets = sorted(p.name for p in (data_home() / "fleets").glob("*") if (p / "fuzz").is_dir())
+    name = args.fleet or (fleets[0] if len(fleets) == 1 else None)
+    if name is None:
+        raise ValueError(f"name the fleet with --fleet (fleets with a fuzz runner on this host: "
+                         f"{', '.join(fleets) or 'none'})")
+    rows = read_stats(fleet_home(name) / "fuzz")
+    if args.campaign:
+        wanted = set(args.campaign)
+        rows = [r for r in rows if r["campaign"] in wanted or r["campaign"].split("/", 1)[1] in wanted]
+        if not rows:
+            raise ValueError(f"no state for campaign {', '.join(sorted(wanted))} in fleet {name}")
+    return print_fuzz_stats(rows)
+
+
 def print_fuzz_stats(rows: list[dict]) -> int:
     from .fuzz import rate
     print(f"{'campaign':28} {'rounds':>6} {'inputs run':>16} {'hours':>8} {'exec/s':>9} {'last exec/s':>11} "
           f"{'corpus':>7}")
-    total_runs = total_secs = 0
+    total_rounds = total_runs = total_secs = 0
     for r in rows:
-        runs, secs = int(r.get("runs", 0)), int(r.get("fuzz_seconds", 0))
-        total_runs, total_secs = total_runs + runs, total_secs + secs
-        print(f"{r['campaign']:28} {r.get('rounds_counted', 0):>6} {runs:>16,} {secs / 3600:>8.1f} "
+        rounds, runs, secs = int(r.get("rounds_counted", 0)), int(r.get("runs", 0)), int(r.get("fuzz_seconds", 0))
+        total_rounds, total_runs, total_secs = total_rounds + rounds, total_runs + runs, total_secs + secs
+        print(f"{r['campaign']:28} {rounds:>6} {runs:>16,} {secs / 3600:>8.1f} "
               f"{rate(runs, secs):>9,} {rate(int(r.get('last_runs', 0)), int(r.get('last_seconds', 0))):>11,} "
               f"{r.get('corpus', 0):>7}")
-    print(f"{'total':28} {'':>6} {total_runs:>16,} {total_secs / 3600:>8.1f} {rate(total_runs, total_secs):>9,}")
+    print(f"{'total':28} {total_rounds:>6} {total_runs:>16,} {total_secs / 3600:>8.1f} "
+          f"{rate(total_runs, total_secs):>9,}")
     print("Counted since the runner began reading libFuzzer's status lines; rounds before that are not "
           "included. Hours are fuzzing time; exec/s is over all of a campaign's jobs together.")
     return 0
@@ -436,16 +458,20 @@ def parser() -> argparse.ArgumentParser:
     tl.add_argument("--until", help="up to this time")
     tl.add_argument("-o", "--output", default="afe-fleet-trace.json", help="where to write the Chrome trace")
 
-    fz = sub.add_parser("fuzz", help="fuzz campaigns without a model, filing findings as tasks (fuzz.py)")
-    fz.add_argument("action", choices=["run", "stats"],
-                    help="run: the runner; stats: inputs fuzzed per campaign, from this host's runner state")
-    fz.add_argument("source")
-    fz.add_argument("--campaign", action="append",
+    fz = sub.add_parser("fuzz", help="fuzz campaigns without a model, filing findings as tasks (fuzz.py)"
+                        ).add_subparsers(dest="action", required=True)
+    fr = fz.add_parser("run", help="run the campaigns' rounds, each when it is due")
+    fr.add_argument("source")
+    fr.add_argument("--campaign", action="append",
                     help="only this campaign (name or project/name, matched at startup); repeatable. "
                     "Without it, every campaign, including any pushed while the runner runs")
-    fz.add_argument("--once", action="store_true", help="one round of each campaign now, then exit")
-    fz.add_argument("--import", dest="import_dir", metavar="DIR",
+    fr.add_argument("--once", action="store_true", help="one round of each campaign now, then exit")
+    fr.add_argument("--import", dest="import_dir", metavar="DIR",
                     help="first add the files under DIR to the campaigns' corpora")
+    fs = fz.add_parser("stats", help="inputs fuzzed and exec/s per campaign, from this host's runner state "
+                                     "(beside a running runner; no network)")
+    fs.add_argument("--fleet", help="the fleet's name (default: the only fleet with a fuzz runner on this host)")
+    fs.add_argument("--campaign", action="append", help="only this campaign (name or project/name); repeatable")
 
     tr = sub.add_parser("trace", help="record every process run in the fleet's containers into the event log "
                                       "(bpftrace; run with sudo)")
