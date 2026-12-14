@@ -42,8 +42,10 @@ stateDiagram-v2
 | `lease` | Current holder, or null. Only `work` and `review` can be leased. |
 | `pr` | Latest PR. Survives failed attempts, so the next worker resumes from it. |
 | `author` | Who produced the PR under review. A reviewer must be someone else. |
-| `strikes` | Leases that ended without progress. Used only for backoff and escalation. |
+| `strikes` | Leases that ended without progress. Used for backoff, escalation and `max_failures`. |
 | `failed_at` | When the last strike was added. The backoff after failures, min(5 min × 2^strikes, 6 h), counts from it: a later success or review does not restart it. |
+
+With `max_failures = N` in task.toml (or project.toml), workers stop claiming the task's work once it has `N` strikes, until the task's definition changes; STATUS.md shows it as `stopped`. Without it, failed work is retried for ever, with backoff.
 
 | Event | Who | Guard | Effect |
 |---|---|---|---|

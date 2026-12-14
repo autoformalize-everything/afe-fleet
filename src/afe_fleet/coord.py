@@ -122,6 +122,23 @@ def blocked_on_spec(td: TaskDef, st: Status) -> dict | None:
     return None
 
 
+def out_of_failures(td: TaskDef, st: Status) -> int | None:
+    """The task's `max_failures` when its work has failed that many times and its definition has
+    not changed since the last attempt, else None. A failed attempt is a strike: a failure report
+    or an expired lease, not a review asking for changes. `max_failures` comes from task.toml,
+    else project.toml; without it a task is retried for ever, with backoff. Editing the task
+    lifts the stop, as for a broken task (blocked_on_spec); its strikes are not reset, so the next
+    failure stops it again."""
+    cap = td.meta.get("max_failures", td.project.get("max_failures"))
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        return None
+    if st.core.need is not Need.WORK or st.core.strikes < cap:
+        return None
+    if (st.last or {}).get("spec") not in (None, td.spec):
+        return None
+    return cap
+
+
 def eligible(td: TaskDef, st: Status, want: Want, done: set[str], now: float | None = None,
              closed: set[str] | None = None, new_work: bool = True) -> str | None:
     """The kind of claim `want` could make on this task, or None. `done` satisfies dependencies;
@@ -143,7 +160,7 @@ def eligible(td: TaskDef, st: Status, want: Want, done: set[str], now: float | N
             return None
     if any(d not in done for d in td.deps):
         return None
-    if kind == "work" and blocked_on_spec(td, st) is not None:
+    if kind == "work" and (blocked_on_spec(td, st) is not None or out_of_failures(td, st) is not None):
         return None
     # The task's definition changed since its last attempt (someone fixed it): no backoff.
     redefined = (st.last or {}).get("spec") not in (None, td.spec)
