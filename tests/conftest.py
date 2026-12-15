@@ -78,11 +78,11 @@ class FakeForge(Forge):
     def ensure_pr(self, *, repo, branch, head_owner, base, title, body, draft):
         for n, pr in self.prs.items():
             if pr["branch"] == branch and pr["state"] == "open":
-                pr["draft"] = draft
+                pr["draft"], pr["body"] = draft, body
                 return {"repo": repo, "number": n, "url": f"pr/{n}", "branch": branch, "fetch": None}
         n = len(self.prs) + 1
         self.prs[n] = {"repo": repo, "branch": branch, "base": base, "title": title, "draft": draft,
-                       "state": "open"}
+                       "state": "open", "body": body}
         return {"repo": repo, "number": n, "url": f"pr/{n}", "branch": branch, "fetch": None}
 
     def post_review(self, pr, sha, verdict, body):

@@ -101,6 +101,7 @@ class Verify:
     log: str
     final: bool = False  # no repair turn, even if not ok (the agent reported the task broken)
     repair: str = ""  # the repair turn's whole message, if not the default "verify failed" one
+    ran: bool = True  # False: not run (the attempt was cut off), so `ok` says nothing about the tree
 
     def repair_message(self) -> str:
         return self.repair or ("The verify command failed. Fix it, commit, and finish again.\n\n"
@@ -358,6 +359,9 @@ def _git_common_dir(work: Path) -> Path | None:
     return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
 
 
+NOT_RUN_LIMITED = Verify(False, "not run: the usage limit stopped the agent before it finished", final=True, ran=False)
+
+
 def run_verify(rt: Runtime, ws: Workspace, cmd: list[str] | None, timeout: float) -> Verify:
     if not cmd:
         return Verify(True, "no verify command")
@@ -543,9 +547,14 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
             if new_results:
                 seen = len(results)
                 run.turns = seen
-                with ev.span("verify") as end:
-                    run.verify = verify()
-                    end["ok"] = run.verify.ok
+                if run.limited_until is not None:
+                    # the usage limit cut the agent off mid-task: checking its half-done tree only
+                    # costs time (a check on unfinished proofs can run for hours) and cannot pass
+                    run.verify = NOT_RUN_LIMITED
+                else:
+                    with ev.span("verify") as end:
+                        run.verify = verify()
+                        end["ok"] = run.verify.ok
                 # a refused agent answers every repair turn with the same refusal
                 if run.verify.ok or run.verify.final or repairs <= 0 or wrapped or run.limited_until is not None:
                     proc.stdin.close()

@@ -184,6 +184,8 @@ class AgentConfig:
     # dozen workers would, past every limit the fleet sets per worker.
     subagents: bool = False
     max_wall: float = 4 * 3600
+    # one run of the task's verify command; past it the verify container is killed and the run fails
+    verify_timeout: float = 3600
     stall: float = 20 * 60
     repairs: int = 2
     # model and effort (see agentchoice.py): the host's [agent] table and CLI overrides
@@ -239,7 +241,7 @@ class HostConfig:
         cli = {k: overrides[k] for k in ("model", "effort") if overrides.get(k)}
         agentchoice.validate(cli, "command line")
         agent.choice_cli = cli
-        for k in ("max_wall", "stall"):
+        for k in ("max_wall", "stall", "verify_timeout"):
             if k in a:
                 setattr(agent, k, parse_duration(a[k]))
         if "cpus" in a:
