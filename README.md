@@ -127,7 +127,7 @@ Per host, `~/.config/afe-fleet/<fleet>.toml`:
 id = "alice/box1"          # default <gh-user>/<hostname>
 slots = 2
 kinds = ["review", "work"]
-filters = ["zlib/*"]
+filters = ["zlib/*"]       # globs on task ids; "!x/*" excludes: ["*", "!zlib/slow/*"]
 push = "fork"              # push work branches to your fork ("origin" if you can push upstream)
 # max_open_prs = 2          # start no new work while 2 of this worker's PRs await review or merging
 # spare_capacity = 1.0     # claim only with spare subscription capacity (below)
