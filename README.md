@@ -89,7 +89,8 @@ fleet.toml
 tasks/<project>/project.toml      repo, base, image, verify, prepare, paths (nearest one above a task applies)
 tasks/<task-id>/TASK.md           the task; a task is a directory with TASK.md and none below it
 tasks/<task-id>/task.toml         optional: deps = [...], kinds = ["work", "review"], priority,
-                                  verify = [...], paths = [...], merge = "human", [agent] model/effort
+                                  verify = [...], paths = [...], merge = "human", max_failures,
+                                  [agent] model/effort
 tasks/<task-id>/done.json         written by the admin when the task is accepted
 tasks/<task-id>/cancelled.json    written by the admin when the task is cancelled
 ```
@@ -126,7 +127,7 @@ Per host, `~/.config/afe-fleet/<fleet>.toml`:
 id = "alice/box1"          # default <gh-user>/<hostname>
 slots = 2
 kinds = ["review", "work"]
-filters = ["zlib/*"]
+filters = ["zlib/*"]       # globs on task ids; "!x/*" excludes: ["*", "!zlib/slow/*"]
 push = "fork"              # push work branches to your fork ("origin" if you can push upstream)
 # max_open_prs = 2          # start no new work while 2 of this worker's PRs await review or merging
 # spare_capacity = 1.0     # claim only with spare subscription capacity (below)

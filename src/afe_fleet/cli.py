@@ -412,7 +412,7 @@ def parser() -> argparse.ArgumentParser:
     wr.add_argument("--id", help="worker id (default <gh-user>/<hostname>)")
     wr.add_argument("--gh-user", help="GitHub login (default: from gh)")
     wr.add_argument("--kinds", help="comma-separated: work,review")
-    wr.add_argument("--filter", action="append", help="glob on task ids; repeatable")
+    wr.add_argument("--filter", action="append", help="glob on task ids; repeatable; a leading ! excludes ('!bzip2/verify/*')")
     wr.add_argument("--host-config", help="per-host config (default ~/.config/afe-fleet/<fleet>.toml)")
     wr.add_argument("--model", help="override the model for every task (e.g. fable-5.2, opus-5.5, sonnet-5.5)")
     wr.add_argument("--effort", help="override the effort level: low, medium, high, xhigh, max")

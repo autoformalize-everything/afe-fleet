@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from .access import AccessRequests
 from .config import Loaded
 from .configrepo import ConfigRepo, TaskDef, Tree, record_path
-from .coord import AdminCoord, AdminView, GitAdmin, ServerAdmin, blocked_on_spec
+from .coord import AdminCoord, AdminView, GitAdmin, ServerAdmin, blocked_on_spec, out_of_failures
 from .events import NOWHERE
 from .forge import Forge, ForgeError, pr_key
 from .gitutil import github_slug
@@ -373,6 +373,9 @@ class Admin:
                 need, lease = st.core.need.value, st.core.lease or ""
                 pr = (st.core.pr or {}).get("url", "") if isinstance(st.core.pr, dict) else ""
                 strikes = str(st.core.strikes)
+                cap = out_of_failures(tree.tasks[tid], st)
+                if cap is not None:
+                    need, strikes = "stopped", f"{st.core.strikes} (max {cap})"
             else:
                 need, lease, pr, strikes = "unclaimed", "", "", "0"
             rows.append(f"| `{tid}` | {need} | {lease} | {pr} | {strikes} |")
