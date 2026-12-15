@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import agentchoice
-from .agent import Runtime, Verify, Workspace, run_agent, run_verify
+from .agent import NOT_RUN_LIMITED, Runtime, Verify, Workspace, run_agent, run_verify
 from .agentchoice import AgentChoice
 from .config import HostConfig, Loaded, fleet_home, id_slug, worker_home
 from .configrepo import TaskDef
@@ -183,6 +183,11 @@ def archive_attempt(ws: Workspace, task_logs: Path, name: str) -> Path | None:
 
 def slug(task: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", task)
+
+
+def verify_word(v: Verify) -> str:
+    """The verify line of a PR: passed, failed, or not run (and why)."""
+    return "passed" if v.ok else "failed" if v.ran else v.log
 
 
 @dataclass
@@ -540,7 +545,7 @@ class Worker:
             report, no repair turn for the checks: pressing the agent to pass a broken task is what
             invites working around it. Changes outside the task's paths still get one, to undo
             them: they would otherwise go into the partial PR the next attempt continues from."""
-            v = run_verify(rt, ws, verify_cmd, self.host.agent.max_wall)
+            v = run_verify(rt, ws, verify_cmd, self.host.agent.verify_timeout)
             if spec_issue(self._read_json(ws.out / "result.json")) is not None:
                 v = Verify(v.ok, v.log, final=True)
             bad = out_of_scope(git, base_ref, paths) if paths else []
@@ -576,8 +581,16 @@ class Worker:
         head = git("rev-parse", "HEAD")
         changed = head != start_sha
         result = self._read_json(ws.out / "result.json")
-        # the in-loop verify ran on this tree already, unless the agent never finished a turn
-        verify = run.verify if run.verify is not None else check()
+        # the in-loop verify ran on this tree already, unless the agent never finished a turn. An
+        # attempt cut off by the usage limit or a shutdown cannot succeed: no check of its tree.
+        if run.verify is not None:
+            verify = run.verify
+        elif run.limited_until is not None:
+            verify = NOT_RUN_LIMITED
+        elif shutdown:
+            verify = Verify(False, "not run: the worker was shutting down", final=True, ran=False)
+        else:
+            verify = check()
         if verify.ok and paths and (bad := out_of_scope(git, base_ref, paths)):  # the sweep above added files
             verify = Verify(False, "changed outside the task's scope: " + ", ".join(bad))
         if shutdown:
@@ -661,7 +674,7 @@ class Worker:
                            nonce=lease.status.lease.get("nonce"), token=self._token(lease), sha=head)
         title = f"{lease.task}: {summary.splitlines()[0][:60]}" if summary else f"afe-fleet: {lease.task}"
         body = (f"Task `{lease.task}`, attempt {lease.epoch} by `{self.worker_id}` ({choice.describe()}).\n\n{summary}\n\n"
-                f"Verify: {'passed' if verify.ok else 'failed'}\n\n<!-- afe-fleet task={lease.task} epoch={lease.epoch} -->")
+                f"Verify: {verify_word(verify)}\n\n<!-- afe-fleet task={lease.task} epoch={lease.epoch} -->")
         ev.begin("pr")
         try:
             pr = self.forge.ensure_pr(repo=proj["repo"], branch=branch, head_owner=owner, base=base,
@@ -680,7 +693,7 @@ class Worker:
             if reuse:
                 did = f"verified `{head[:12]}` as is (no new commits)" if verified_as_is else f"pushed `{head[:12]}`"
                 self.forge.comment(pr, f"Attempt {lease.epoch} by `{self.worker_id}` ({choice.describe()}) {did}."
-                                       f"\n\n{summary}\n\nVerify: {'passed' if verify.ok else 'failed'}")
+                                       f"\n\n{summary}\n\nVerify: {verify_word(verify)}")
             elif isinstance(prev, dict) and prev.get("number") and prev.get("repo") == proj["repo"] \
                     and prev.get("number") != pr.get("number") and self._pr_open(prev):
                 self.forge.close(prev, f"Superseded by {pr.get('url') or '#' + str(pr.get('number'))} "

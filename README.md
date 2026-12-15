@@ -140,6 +140,7 @@ command = ["claude", "-p", "--input-format", "stream-json", "--output-format", "
            "--verbose", "--dangerously-skip-permissions"]
 max_wall = "4h"
 stall = "20m"
+verify_timeout = "1h"   # one run of the task's verify command; the default
 repairs = 2
 # model = "opus-5.5"       # host default when the task and project say nothing
 # effort = "high"
