@@ -26,7 +26,8 @@ per window, and claims only when every window stays under its cap. Its parts:
   `pace * elapsed + allowance` at the attempt's expected end, so that a week's limit is spread
   over the week instead of spent in its first days (`pace = 0`: no pace line).
 
-A kind that does not fit is not claimed; a cheaper one still may be (a review when work does not
+Only the windows the provider reports are planned for: a plan may have no 5-hour window (the Max
+plan from 2026-12-17 reports only weekly ones). A kind that does not fit is not claimed; a cheaper one still may be (a review when work does not
 fit). Running attempts are never interrupted: the plan gates claims, and the usage-limit pause
 (worker.LimitPause) still covers an estimate that was wrong.
 """
@@ -419,15 +420,6 @@ def project(windows: list[Window], cal: Calibration, running: list[Reservation],
     return out
 
 
-def with_missing(windows: list[Window], cal: Calibration, now: float) -> list[Window]:
-    """The windows, plus a fresh empty one for each window the calibration knows but the reading
-    leaves out (a report may omit a window nothing has used yet): the work still has to fit in it."""
-    have = {w.name for w in windows}
-    extra = [Window(name, 0.0, 0.0, now + window_length(name))
-             for name in cal.k if name not in have and window_length(name)]
-    return windows + extra
-
-
 class Planner:
     """The plan for one account, shared by a process's slots. `admit` decides which kinds a
     worker may claim now and reserves for the most expensive of them; `bind` fits the
@@ -479,7 +471,6 @@ class Planner:
         if windows is None:
             return (), None, f"usage unknown ({error})"
         now = self.clock()
-        windows = with_missing(windows, cal, now)
         with self.ledger.locked():
             running = self.ledger.load()
             fitting, reasons = [], {}
@@ -526,6 +517,6 @@ class Planner:
         windows, _ = self.usage.reading(self.max_age)
         with self.ledger.locked():
             running = self.ledger.load()
-        ps = project(with_missing(windows or [], cal, self.clock()), cal, running, None, self.clock(), margin=self.margin, pace=self.pace,
+        ps = project(windows or [], cal, running, None, self.clock(), margin=self.margin, pace=self.pace,
                      allowance=self.allowance, quantile=self.quantile)
         return cal, windows, running, ps

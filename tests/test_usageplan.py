@@ -179,13 +179,13 @@ def test_planner_bind_fits_the_reservation_to_the_claim(tmp_path):
     assert (r.task, r.kind, r.rate) == ("some/task", "review", pytest.approx(10.0))
 
 
-def test_planner_counts_a_window_the_report_leaves_out(tmp_path):
-    # the report has only the week; the calibrated 5-hour window still limits a claim
+def test_planner_plans_only_the_reported_windows(tmp_path):
+    # a plan with only a weekly window: the calibrated 5-hour fit does not limit claims
     week = Window("weekly_all", 0.0, 0.5, 3.5 * 86400)
-    cal = cal_with(work=(200.0, 1.0))  # one attempt is 200% of a 5-hour window
+    cal = cal_with(work=(200.0, 1.0))  # 200% of a 5-hour window, if there were one
     cal.k["weekly_all"] = 0.0001
     kinds, _, why = planner(tmp_path, [week], cal).admit("w", ("work",))
-    assert kinds == () and "session" in why
+    assert kinds == ("work",) and "session" not in why
 
 
 def test_ledger_drops_reservations_of_dead_processes(tmp_path):
