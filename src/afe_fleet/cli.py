@@ -136,7 +136,7 @@ def cmd_worker(args) -> int:
                                model=args.model, effort=args.effort, spare_capacity=args.spare_capacity,
                                spare_ease_in=args.spare_ease_in, spare_allowance=args.spare_allowance,
                                max_open_prs=args.max_open_prs, usage_warning=args.usage_warning,
-                               usage_plan=False if args.no_usage_plan else None)
+                               usage_plan=False if args.no_usage_plan else None, level=args.level)
 
     host = host_config(gh_user)
     if host.gh_user is None:
@@ -484,6 +484,8 @@ def parser() -> argparse.ArgumentParser:
     wr.add_argument("--usage-warning", type=float, metavar="FRACTION",
                     help="warn when a subscription window has less than this fraction of its limit left "
                          "(default 0.1; 0: never)")
+    wr.add_argument("--level", type=int, metavar="N",
+                    help="the model level of this worker: tasks with a higher min_level are not claimed")
     wr.add_argument("--no-usage-plan", action="store_true",
                     help="claim without the usage plan (usageplan.py): until the subscription refuses")
     wr.add_argument("--once", action="store_true", help="one claim and attempt, then exit")

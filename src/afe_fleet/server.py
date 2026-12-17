@@ -124,7 +124,7 @@ class Store:
     def claim(self, body: dict) -> tuple[int, Any]:
         want = Want(body["worker"], body.get("gh_user"), tuple(body.get("kinds") or ("review", "work")),
                     tuple(body.get("filters") or ()), bool(body.get("allow_self_review")),
-                    body.get("max_open_prs"), tuple(body.get("authors") or ()))
+                    body.get("max_open_prs"), tuple(body.get("authors") or ()), body.get("level"))
         meta = dict(body.get("meta") or {})
         nonce = meta.get("nonce")
         with self.lock:

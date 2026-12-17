@@ -484,7 +484,7 @@ def run_agent(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
     except OSError as e:
         rt.stop()
         return AgentRun("error", None, errors=[f"cannot start agent: {e}"])
-    ev.begin("agent", cli="claude")
+    ev.begin("agent", cli="claude", **_model_fields(choice, argv))
 
     run = AgentRun("exit", None)
     last_output = [time.monotonic()]
@@ -693,6 +693,16 @@ def _codex_turn(rt: Runtime, ws: Workspace, argv: list[str], env: dict[str, str]
     return turn
 
 
+def _model_fields(choice: AgentChoice | None, argv: list[str]) -> dict:
+    """The model and effort an agent runs with, for its `agent` event: the choice's, else the
+    command line's (`-m`/`--model`; Codex keeps the model of its configured command)."""
+    model = choice.model if choice else None
+    for flag, value in zip(argv, argv[1:]):
+        if model is None and flag in ("-m", "--model"):
+            model = value
+    return {"model": model, "effort": choice.effort if choice else None}
+
+
 def run_codex(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], Verify],
               cancel: threading.Event, repairs: int | None = None,
               choice: AgentChoice | None = None) -> AgentRun:
@@ -712,7 +722,7 @@ def run_codex(rt: Runtime, ws: Workspace, prompt: str, *, verify: Callable[[], V
     start = time.monotonic()
     message, wrapped = prompt, False
     ev = rt.events
-    ev.begin("agent", cli="codex")
+    ev.begin("agent", cli="codex", **_model_fields(choice, [*cfg.command, *extra]))
     try:
         while True:
             ev.begin("turn")

@@ -17,6 +17,7 @@ from afe_fleet.usageplan import (
     calibrate,
     project,
     read_events,
+    spend,
 )
 
 
@@ -234,3 +235,11 @@ def test_host_config_plan_options(tmp_path):
     p.write_text('[worker]\nusage_plan = "false"\n')
     with pytest.raises(ValueError, match="usage_plan"):
         HostConfig.load("f", p)
+
+
+def test_spend_from_cost_or_codex_tokens():
+    assert spend({"cost": 1.5, "tokens": {"input": 10**6}}) == 1.5
+    # Codex: input includes the cached part; 1M input of which 0.9M cached, 10k output, 2k reasoning
+    t = {"tokens": {"input": 1_000_000, "cache_read": 900_000, "output": 10_000, "reasoning": 2_000}}
+    assert spend(t) == pytest.approx(0.1 * 2.5 + 0.9 * 0.25 + 0.012 * 15)
+    assert spend({"tokens": None}) == 0.0
