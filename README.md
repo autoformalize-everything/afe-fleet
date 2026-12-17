@@ -184,6 +184,22 @@ reads the same record and asks only when it is older than five minutes. A window
 warning, once per window and reset. `--events DIR` reads logs copied from other
 hosts. Each attempt's transcripts are kept beside it, in `fleets/<fleet>/logs/`.
 
+### The panel: what the agents are doing, and the tasks
+
+```sh
+afe-fleet panel autoformalize-everything/afe-tasks            # http://<this host>:8765/
+afe-fleet panel autoformalize-everything/afe-tasks --host 127.0.0.1 --port 9000
+```
+
+A web page with two views. **Agents** is a flame chart per worker over the last 24 or 48 hours,
+from this host's event logs: attempts (work, review; their outcome on the lower edge) and the time
+a worker was held back (usage limit, usage plan, PR limit) on the first row, then each attempt's
+steps (fetch, agent, verify, push, PR), the agent's turns and its tool calls. Zoom with the wheel,
+pan by dragging, hover for the task, model, cost and command. **Tasks** lists every task grouped by
+status, in progress first (worker, how long, last heartbeat), then reviews, merges, work, waiting
+and held ones. The page updates every minute. It listens on every address by default, with no
+authentication: use `--host 127.0.0.1` where the network is not yours.
+
 ### Fewer review rounds
 
 Each "changes requested" costs an attempt and another review, so the worker removes the

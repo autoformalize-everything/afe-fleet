@@ -409,6 +409,27 @@ def print_fuzz_stats(rows: list[dict]) -> int:
     return 0
 
 
+# -- panel -------------------------------------------------------------------------------------
+
+def cmd_panel(args) -> int:
+    import socket
+
+    from .panel import Panel, serve
+    loaded = load(args.source)
+    coord = _admin_coord(loaded, store="panel-lock.git")  # its own mirror: never the admin's
+
+    def tasks():
+        return loaded.config.load(loaded.config.fetch()), coord.snapshot()
+    panel = Panel(_events_dir(args, need_events=True), tasks)
+    where = [f"http://{socket.gethostname()}:{args.port}/"] if args.host in ("0.0.0.0", "::") else []
+    print(f"afe-fleet panel on {args.host}:{args.port} " + (f"({where[0]})" if where else ""), flush=True)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("No authentication: anyone who can reach this port sees the fleet's tasks and agent activity.",
+              flush=True)
+    serve(panel, args.host, args.port)
+    return 0
+
+
 # -- status ------------------------------------------------------------------------------------
 
 def cmd_status(args) -> int:
@@ -515,6 +536,13 @@ def parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="print the task table")
     st.add_argument("source")
 
+    pn = sub.add_parser("panel", help="a web page: the agents' recent activity as a flame chart, and the tasks by status")
+    pn.add_argument("source")
+    pn.add_argument("--host", default="0.0.0.0", help="address to listen on (default: all; 127.0.0.1 for this host only)")
+    pn.add_argument("--port", type=int, default=8765)
+    pn.add_argument("--fleet", help="the fleet's name, for its event logs (default: the only fleet on this host)")
+    pn.add_argument("--events", help="an events directory to read instead")
+
     tl = sub.add_parser("timeline", help="a trace of what workers spent their time on, from the event logs")
     tl.add_argument("--fleet", help="the fleet's name (default: the only fleet with event logs on this host)")
     tl.add_argument("--events", help="an events directory to read instead (e.g. one copied from another host)")
@@ -568,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     _setup_logging(args.verbose)
     try:
         return {"worker": cmd_worker, "admin": cmd_admin, "server": cmd_server, "status": cmd_status,
-                "timeline": cmd_timeline, "trace": cmd_trace, "fuzz": cmd_fuzz, "service": cmd_service,
+                "timeline": cmd_timeline, "panel": cmd_panel, "trace": cmd_trace, "fuzz": cmd_fuzz, "service": cmd_service,
                 "usage": cmd_usage}[args.cmd](args)
     except (ValueError, FileNotFoundError, RuntimeError) as e:
         log.error("%s", e)
