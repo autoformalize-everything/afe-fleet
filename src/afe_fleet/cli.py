@@ -96,11 +96,15 @@ def cmd_usage(args) -> int:
     if args.recalibrate:
         planner.refresh = 0
     cal, windows, running, ps = planner.status()
-    print(f"calibration of {time.strftime('%Y-%m-%d %H:%M', time.gmtime(cal.at))} UTC:")
+    print(f"calibration of {time.strftime('%Y-%m-%d %H:%M', time.gmtime(cal.at))} UTC"
+          + (f", plan change seen at {time.strftime('%Y-%m-%d %H:%M', time.gmtime(cal.changed))} UTC"
+             if cal.changed else "") + ":")
     for w in sorted(cal.k):
         f = cal.fits.get(w, {})
         print(f"  {w}: {cal.k[w]:.5f} of the limit per agent dollar (a limit is ${1 / cal.k[w]:,.0f}), "
-              f"{cal.external[w]:.4f} per hour outside the fleet; {f.get('intervals')} intervals, R² {f.get('r2')}")
+              f"{cal.external[w]:.4f} per hour outside the fleet; {f.get('intervals')} intervals, R² {f.get('r2')}"
+              + (f"; from before the plan change ({f.get('after_change')} intervals since)"
+                 if f.get("before_change") else ""))
     print(f"attempts (dollars per hour while running, mean hours, hours at {planner.quantile:.0%}):")
     for key in sorted(cal.attempts):
         e = Expect.of(tuple(x) for x in cal.attempts[key])

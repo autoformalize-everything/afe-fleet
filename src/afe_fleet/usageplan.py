@@ -59,6 +59,7 @@ WINDOW_S = {"session": 5 * HOUR, "5h": 5 * HOUR, "7d": 7 * 86400.0}
 # and a week of about 15 of those (measured on a Claude Max account, December 2026).
 DEFAULT_K = {"short": 0.01, "long": 0.0007}
 MIN_INTERVALS = 20  # usage intervals a window needs before its fit replaces the prior
+MIN_INTERVALS_LONG = 8  # for windows of a day or more, read at least 3 h apart
 MIN_ATTEMPTS = 5  # a worker's own attempts of a kind needed before they replace the fleet's
 DEFAULT_ATTEMPT = {"work": (10.0, 1.0), "review": (1.0, 0.1)}  # (dollars, hours) with no history
 
@@ -86,6 +87,7 @@ class Calibration:
     # "worker\tkind" -> [[dollars, hours], ...] of its recent attempts, newest last
     attempts: dict[str, list[list[float]]] = field(default_factory=dict)
     at: float = 0.0
+    changed: float = 0.0  # the latest plan change seen in the readings (0: none)
 
     def k_of(self, window: str) -> float:
         return self.k.get(window, DEFAULT_K["long" if _long(window) else "short"])
@@ -101,12 +103,13 @@ class Calibration:
         return fleet if len(fleet) >= MIN_ATTEMPTS else [DEFAULT_ATTEMPT.get(kind, DEFAULT_ATTEMPT["work"])]
 
     def to_json(self) -> dict:
-        return {"k": self.k, "external": self.external, "fits": self.fits, "attempts": self.attempts, "at": self.at}
+        return {"k": self.k, "external": self.external, "fits": self.fits, "attempts": self.attempts, "at": self.at,
+                "changed": self.changed}
 
     @staticmethod
     def from_json(d: dict) -> Calibration:
         return Calibration(d.get("k", {}), d.get("external", {}), d.get("fits", {}), d.get("attempts", {}),
-                           d.get("at", 0.0))
+                           d.get("at", 0.0), d.get("changed", 0.0))
 
 
 @dataclass(frozen=True)
@@ -223,31 +226,61 @@ def calibrate(events: Iterable[dict], cli: str, *, keep_attempts: int = 50) -> C
     turns = [t for t in turns if agent_cli.get(t[2], cli) == cli and t[1] > t[0]]
     turns.sort()
     cal = Calibration(at=time.time())
-    by_window: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
+    by_window: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+    # A plan change (an upgrade, a downgrade) shows as a window whose usage drops before its reset,
+    # or that restarts before its reset was due. Limits per dollar differ across it, so the fit
+    # uses only the intervals after the latest change once there are enough of them.
+    changed = 0.0
+    series: dict[str, list[tuple[float, list[tuple[float, float]]]]] = defaultdict(list)
     for (name, resets), pts in readings.items():
         length = window_length(name)
-        if length is None:
-            continue
+        if length is not None:
+            series[name].append((resets, sorted(p for p in pts if resets - length <= p[0] <= resets)))
+    for name, ws in series.items():
+        ws.sort()
+        length = window_length(name) or 0
+        for (r0, p0), (r1, p1) in zip(ws, ws[1:]):
+            if p1 and r1 - length < r0 - 1800 and p0 and p1[0][0] < r0:  # restarted early
+                changed = max(changed, p1[0][0])
+        for _, pts in ws:
+            for (_, ua), (b, ub) in zip(pts, pts[1:]):
+                if ub < ua - 0.02:
+                    changed = max(changed, b)
+    for name, ws in series.items():
+        length = window_length(name) or 0
         gap = 900.0 if length < 86400 else 3 * HOUR  # usage is reported in whole percent
-        pts = sorted(p for p in pts if resets - length <= p[0] <= resets)
-        sel: list[tuple[float, float]] = []
-        for p in pts:
-            if p[1] >= 0.97:  # at the limit the rise stops for want of room, not of use
-                sel.append(p)
-                break
-            if not sel or p[0] - sel[-1][0] >= gap:
-                sel.append(p)
-        for (a, ua), (b, ub) in zip(sel, sel[1:]):
-            spent = sum(c * (min(b, t1) - max(a, t0)) / (t1 - t0) for t0, t1, _, c in turns
-                        if t0 < b and t1 > a)
-            by_window[name].append((spent, (b - a) / HOUR, ub - ua))
+        for _, pts in ws:
+            sel: list[tuple[float, float]] = []
+            for p in pts:
+                if sel and p[1] < sel[-1][1] - 0.02:  # the drop of a plan change: start again
+                    sel = [p]
+                    continue
+                if p[1] >= 0.97:  # at the limit the rise stops for want of room, not of use
+                    sel.append(p)
+                    break
+                if not sel or p[0] - sel[-1][0] >= gap:
+                    sel.append(p)
+            for (a, ua), (b, ub) in zip(sel, sel[1:]):
+                if a < changed < b or ub < ua:
+                    continue
+                spent = sum(c * (min(b, t1) - max(a, t0)) / (t1 - t0) for t0, t1, _, c in turns
+                            if t0 < b and t1 > a)
+                by_window[name].append((spent, (b - a) / HOUR, ub - ua, a))
+    cal.changed = changed
     for name, rows in by_window.items():
-        if len(rows) < MIN_INTERVALS:
+        need = MIN_INTERVALS if (window_length(name) or 0) < 86400 else MIN_INTERVALS_LONG
+        after = [r for r in rows if r[3] >= changed]
+        stale = len(after) < need
+        use = rows if stale else after  # before enough data after a change: the old plan's fit
+        if stale and changed:
+            use = [r for r in rows if r[3] < changed]
+        if len(use) < need:
             continue
-        k, ext, r2 = _nnls2(rows)
+        k, ext, r2 = _nnls2([r[:3] for r in use])
         if k > 0:
             cal.k[name], cal.external[name] = k, ext
-            cal.fits[name] = {"intervals": len(rows), "r2": round(r2, 3)}
+            cal.fits[name] = {"intervals": len(use), "r2": round(r2, 3),
+                              **({"before_change": True, "after_change": len(after)} if stale and changed else {})}
     for key, xs in attempts.items():
         if agent_cli.get(key.split("\t")[0], cli) == cli:
             cal.attempts[key] = [[round(c, 4), round(h, 4)] for _, c, h in sorted(xs)[-keep_attempts:]]
@@ -386,6 +419,15 @@ def project(windows: list[Window], cal: Calibration, running: list[Reservation],
     return out
 
 
+def with_missing(windows: list[Window], cal: Calibration, now: float) -> list[Window]:
+    """The windows, plus a fresh empty one for each window the calibration knows but the reading
+    leaves out (a report may omit a window nothing has used yet): the work still has to fit in it."""
+    have = {w.name for w in windows}
+    extra = [Window(name, 0.0, 0.0, now + window_length(name))
+             for name in cal.k if name not in have and window_length(name)]
+    return windows + extra
+
+
 class Planner:
     """The plan for one account, shared by a process's slots. `admit` decides which kinds a
     worker may claim now and reserves for the most expensive of them; `bind` fits the
@@ -424,7 +466,7 @@ class Planner:
                 tmp.write_text(json.dumps(cal.to_json(), indent=1))
                 tmp.replace(self.cal_path)
                 log.info("%s usage calibrated in %.0fs: %s", self.cli, time.monotonic() - started,
-                         ", ".join(f"{w} {cal.k[w]:.4f}/$ + {cal.external[w]:.3f}/h outside "
+                         ", ".join(f"{w} {cal.k[w]:.4f}/$ + {cal.external_of(w):.3f}/h outside "
                                    f"({cal.fits.get(w, {}).get('intervals')} intervals)" for w in sorted(cal.k)) or "no fit yet")
         self._cal = cal
         return cal
@@ -437,6 +479,7 @@ class Planner:
         if windows is None:
             return (), None, f"usage unknown ({error})"
         now = self.clock()
+        windows = with_missing(windows, cal, now)
         with self.ledger.locked():
             running = self.ledger.load()
             fitting, reasons = [], {}
@@ -483,6 +526,6 @@ class Planner:
         windows, _ = self.usage.reading(self.max_age)
         with self.ledger.locked():
             running = self.ledger.load()
-        ps = project(windows or [], cal, running, None, self.clock(), margin=self.margin, pace=self.pace,
+        ps = project(with_missing(windows or [], cal, self.clock()), cal, running, None, self.clock(), margin=self.margin, pace=self.pace,
                      allowance=self.allowance, quantile=self.quantile)
         return cal, windows, running, ps
