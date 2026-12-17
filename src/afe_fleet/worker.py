@@ -22,7 +22,7 @@ import shlex
 import shutil
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -265,6 +265,8 @@ class Worker:
         self.capacity = None  # capacity.SpareCapacity: claim only with spare subscription capacity
         self.pause = LimitPause()  # shared by the process's slots: no claims while the limit is spent
         self.usage = None  # capacity.Usage: the agent CLI's subscription usage, shared by the slots
+        self.planner = None  # usageplan.Planner: claim only what fits in the subscription's windows
+        self._planned: str | None = None  # the last plan decision logged
         self._spare: bool | None = None
         self.events_log: EventLog | None = None  # the process's event log (events.py); None: none
         # why the last claim found nothing: no-task, pr-limit (only the open-PR limit kept new work
@@ -336,26 +338,46 @@ class Worker:
             if not spare:
                 self.idle_reason = "capacity"
                 return False
-        nonce = secrets.token_hex(8)
-        meta = {"worker": self.worker_id, "gh_user": self.host.gh_user, "nonce": nonce,
-                "claimed_at": now_iso(), "heartbeat_at": now_iso()}
-        with self.ev.span("claim") as end:
-            lease = self.coord.claim(self.want(), meta)
-            if lease is not None:
-                end.update(task=lease.task, kind=lease.kind, epoch=lease.epoch)
-        if lease is None:
-            self.idle_reason = getattr(self.coord, "blocked", None) or "no-task"
-            return False
-        log.info("claimed %s (%s, epoch %d)", lease.task, lease.kind, lease.epoch)
-        self.journal.write(step="claimed", task=lease.task, epoch=lease.epoch, kind=lease.kind, nonce=nonce,
-                           token=lease.handle if isinstance(self.coord, ServerCoord) else None)
+        want, rid = self.want(), None
+        if self.planner is not None:
+            # the usage plan: only the kinds expected to fit, with a reservation held from here to
+            # the attempt's end, so the account's other workers count this one
+            kinds, rid, why = self.planner.admit(self.worker_id, want.kinds)
+            decision = f"claiming {'/'.join(kinds)}" if kinds else "not claiming"
+            if decision != self._planned:
+                log.info("usage plan: %s (%s)", decision, why)
+                self._planned = decision
+            self.ev.instant("plan", kinds=list(kinds), why=why)
+            if not kinds:
+                self.idle_reason = "usage-plan"
+                return False
+            want = replace(want, kinds=kinds)
         try:
-            self.attempt(lease)
-        except Fenced as e:
-            log.warning("lost the lease on %s: %s", lease.task, e)
+            nonce = secrets.token_hex(8)
+            meta = {"worker": self.worker_id, "gh_user": self.host.gh_user, "nonce": nonce,
+                    "claimed_at": now_iso(), "heartbeat_at": now_iso()}
+            with self.ev.span("claim") as end:
+                lease = self.coord.claim(want, meta)
+                if lease is not None:
+                    end.update(task=lease.task, kind=lease.kind, epoch=lease.epoch)
+            if lease is None:
+                self.idle_reason = getattr(self.coord, "blocked", None) or "no-task"
+                return False
+            log.info("claimed %s (%s, epoch %d)", lease.task, lease.kind, lease.epoch)
+            if rid is not None:
+                self.planner.bind(rid, self.worker_id, lease.task, lease.kind)
+            self.journal.write(step="claimed", task=lease.task, epoch=lease.epoch, kind=lease.kind, nonce=nonce,
+                               token=lease.handle if isinstance(self.coord, ServerCoord) else None)
+            try:
+                self.attempt(lease)
+            except Fenced as e:
+                log.warning("lost the lease on %s: %s", lease.task, e)
+            finally:
+                self.journal.clear()
+            return True
         finally:
-            self.journal.clear()
-        return True
+            if rid is not None:
+                self.planner.release(rid)
 
     # -- recovery ------------------------------------------------------------------------------
 
