@@ -427,9 +427,18 @@ cv.addEventListener('mousemove', e => {
     view = [a, b]; follow = b >= span - 1; draw(); tip.style.display = 'none'; return;
   }
   const s = hit(e.offsetX, e.offsetY);
-  if (s) { tip.textContent = s; tip.style.display = 'block'; tip.style.left = (e.pageX + 12) + 'px'; tip.style.top = (e.pageY + 12) + 'px'; }
+  if (s) { tip.textContent = s; tip.style.display = 'block'; place(e.clientX, e.clientY); }
   else tip.style.display = 'none';
 });
+// beside the pointer, flipped to its other side where it would leave the window, and kept inside
+function place(x, y) {
+  const w = tip.offsetWidth, h = tip.offsetHeight, W = innerWidth, H = innerHeight, m = 8;
+  let left = x + 14, top = y + 14;
+  if (left + w > W - m) left = x - 14 - w;
+  if (top + h > H - m) top = y - 14 - h;
+  tip.style.left = Math.max(m, Math.min(left, W - m - w)) + 'px';
+  tip.style.top = Math.max(m, Math.min(top, H - m - h)) + 'px';
+}
 cv.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
 cv.addEventListener('dblclick', () => { view = [0, D.now - D.since]; follow = true; draw(); });
 addEventListener('resize', () => { if (D) { layout(); draw(); } });
@@ -447,7 +456,8 @@ def render_agents(now: float, hours: int) -> str:
     help_ = ('<div class="legend">Last ' + switch + '<span>wheel: zoom · drag: pan · double-click: all · '
              'hover: details · times UTC · red line: now</span></div>')
     body = (help_ + legend + '<div style="position:relative"><canvas id="fc"></canvas></div>'
-            '<div id="tip" style="display:none;position:absolute;z-index:9;white-space:pre-wrap;max-width:560px;'
+            '<div id="tip" style="display:none;position:fixed;z-index:9;white-space:pre-wrap;max-width:min(560px,90vw);'
+            'max-height:80vh;overflow:hidden;overflow-wrap:anywhere;'
             'background:#1f2328;color:#fff;font-size:12px;padding:6px 8px;border-radius:6px;pointer-events:none">'
             f"</div><script>{FLAME_JS}</script>")
     return page(f"afe-fleet: agents, {hours} h", "agents", body, now, refresh=False)
