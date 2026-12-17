@@ -133,6 +133,7 @@ push = "fork"              # push work branches to your fork ("origin" if you ca
 # usage_plan = true        # claim only what fits in the subscription's windows (below)
 # plan_pace = 1.0          # ... spreading weekly limits over the week (0: no pace line)
 # plan_account = "max1"    # the ledger shared by the workers on one subscription (default: the CLI)
+# level = 3                # this worker's model level: tasks with a higher min_level are skipped
 # spare_capacity = 1.0     # claim only with spare subscription capacity (below)
 # usage_warning = 0.1      # warn when a usage window has less than 10% left
 # spare_ease_in = 0.1      # ... with a head start after each window resets
@@ -398,6 +399,14 @@ model = "fable-5.2"        # this project's work needs the strongest model
   the worker logs why.
 - The choice is passed as `--model` / `--effort` (host config `model_args` / `effort_args` change
   that for other agent CLIs) and recorded in the task's status, the PR body and the review.
+  The model and effort each agent ran with are also on its `agent` event in the event log
+  (for Codex, the `-m` of its command).
+
+**Model levels.** A model named in `[agent]` says what a Claude worker runs; it does not limit who
+claims the task. To keep a task from weaker models, give it a level instead, `min_level = 3` in
+`task.toml` or `project.toml`, and give each worker its model's level, `[worker] level = 3` (or
+`worker run --level 3`). A worker claims only tasks whose `min_level` is at most its level; a
+worker that declares no level claims at any.
 
 ## Test
 

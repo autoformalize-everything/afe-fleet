@@ -145,6 +145,25 @@ def _quantile(xs: Iterable[float], q: float) -> float:
     return s[min(len(s) - 1, int(len(s) * q))] if s else 0.0
 
 
+# Dollars per million tokens for a turn whose agent reports no cost (Codex reports only tokens):
+# rough list prices, so that the prior `k` applies until a fit; the fit itself only needs a
+# measure proportional to use.
+TOKEN_PRICE = {"input": 2.5, "cache_read": 0.25, "output": 15.0, "reasoning": 15.0}
+
+
+def spend(turn: dict) -> float:
+    """A turn's cost in dollars: as its agent reported it, else estimated from its tokens."""
+    if turn.get("cost"):
+        return float(turn["cost"])
+    tok = turn.get("tokens")
+    if not isinstance(tok, dict):
+        return 0.0
+    n = {k: float(tok.get(k) or 0) for k in TOKEN_PRICE}
+    if "cache_write" not in tok:  # Codex counts cached input inside `input`
+        n["input"] = max(0.0, n["input"] - n["cache_read"])
+    return sum(TOKEN_PRICE[k] * n[k] for k in TOKEN_PRICE) / 1e6
+
+
 def _nnls2(rows: list[tuple[float, float, float]]) -> tuple[float, float, float]:
     """Least squares y ≈ a·x1 + b·x2 with a, b ≥ 0, for rows (x1, x2, y); and R²."""
     def fit(cols: tuple[int, ...]) -> tuple[float, ...]:
@@ -214,7 +233,7 @@ def calibrate(events: Iterable[dict], cli: str, *, keep_attempts: int = 50) -> C
                     open_turn[key] = e["t"]
                 elif e.get("ph") == "E" and key in open_turn:
                     t0 = open_turn.pop(key)
-                    cost = e.get("cost") or 0.0
+                    cost = spend(e)
                     turns.append((t0, e["t"], w, cost))
                     att_cost[key] += cost
             elif e.get("ph") == "B":

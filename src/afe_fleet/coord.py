@@ -60,6 +60,10 @@ class Want:
     # Reviews and work on an existing PR are still claimed.
     max_open_prs: int | None = None
     authors: tuple[str, ...] = ()
+    # How capable the worker's model is ([worker] level): a task with `min_level` above it is not
+    # claimed. Tasks never name the model that may claim them, only the level it needs. None: the
+    # worker declares no level and claims at any.
+    level: int | None = None
 
     def at_pr_limit(self, statuses) -> bool:
         if self.max_open_prs is None:
@@ -149,6 +153,12 @@ def matches_filters(task_id: str, filters: tuple[str, ...] | list[str]) -> bool:
     return not any(fnmatch.fnmatchcase(task_id, f) for f in exc)
 
 
+def min_level(td: TaskDef) -> int:
+    """The model level a task needs: `min_level` in task.toml, else in project.toml, else 0."""
+    v = td.meta.get("min_level", td.project.get("min_level", 0))
+    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
 def eligible(td: TaskDef, st: Status, want: Want, done: set[str], now: float | None = None,
              closed: set[str] | None = None, new_work: bool = True) -> str | None:
     """The kind of claim `want` could make on this task, or None. `done` satisfies dependencies;
@@ -157,6 +167,8 @@ def eligible(td: TaskDef, st: Status, want: Want, done: set[str], now: float | N
     if td.id in (closed if closed is not None else done) or st.core.lease is not None:
         return None
     if not matches_filters(td.id, want.filters):
+        return None
+    if want.level is not None and want.level < min_level(td):
         return None
     kind = {Need.WORK: "work", Need.REVIEW: "review"}.get(st.core.need)
     if kind is None or kind not in want.kinds or kind not in td.kinds:
@@ -360,7 +372,7 @@ class ServerCoord(Coord):
         code, body = self.call("POST", "/worker/task-claim", {
             "worker": want.worker, "gh_user": want.gh_user, "kinds": list(want.kinds),
             "filters": list(want.filters), "allow_self_review": want.allow_self_review,
-            "max_open_prs": want.max_open_prs, "authors": list(want.authors),
+            "max_open_prs": want.max_open_prs, "authors": list(want.authors), "level": want.level,
             "meta": {**meta, "nonce": nonce}})
         if code == 204:
             return None

@@ -212,6 +212,8 @@ class HostConfig:
     spare_allowance: float = 0.0
     # start no new work while this many of the worker's own PRs await review or merging (coord.Want)
     max_open_prs: int | None = None
+    # the worker's model level: tasks with a higher `min_level` are not claimed (coord.Want.level)
+    level: int | None = None
     # warn when a subscription window has less than this fraction of its limit left; 0: never
     usage_warning: float = 0.1
     # the usage plan (usageplan.py): claim only what is expected to fit in every window, the
@@ -271,6 +273,7 @@ class HostConfig:
                                       f"{path}: [worker] spare_allowance"),
             max_open_prs=_count(_first(overrides.get("max_open_prs"), w.get("max_open_prs")),
                                 f"{path}: [worker] max_open_prs"),
+            level=_count(_first(overrides.get("level"), w.get("level")), f"{path}: [worker] level"),
             usage_warning=_fraction(_first(overrides.get("usage_warning"), w.get("usage_warning"), 0.1),
                                     f"{path}: [worker] usage_warning"),
             usage_plan=_flag(_first(overrides.get("usage_plan"), w.get("usage_plan"), True),
