@@ -177,9 +177,9 @@ def cmd_worker(args) -> int:
                                  allowance=host.spare_allowance, usage=usage)
         log.info("claiming only with spare %s capacity: used < %g × elapsed + %g × (1 − elapsed) + %g in every "
                  "window", host.agent.cli, host.spare_capacity, host.spare_ease_in, host.spare_allowance)
-    else:
-        log.warning("no [worker] spare_capacity: this worker claims until the %s subscription is spent, "
-                    "whatever else uses the account", host.agent.cli)
+    elif not host.usage_plan:
+        log.warning("no usage plan and no [worker] spare_capacity: this worker claims until the %s subscription "
+                    "is spent, whatever else uses the account", host.agent.cli)
 
     planner = _planner(host, usage, loaded.fleet.name) if host.usage_plan else None
     if planner is not None:
