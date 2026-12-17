@@ -59,6 +59,24 @@ def test_calibrate_recovers_k_external_and_attempts():
     assert sum(e.hours) / len(e.hours) == pytest.approx(1.0)
 
 
+def test_calibrate_after_a_plan_change():
+    # 60 h at k = 0.01, then the plan doubles: usage drops to 0 mid-window and rises half as fast
+    before = [e for e in synthetic_events(k=0.01) if e["t"] < 1_000_000.0 + 57.5 * HOUR]  # mid-window
+    t_change = max(e["t"] for e in before)
+    after = [dict(e, t=e["t"] + t_change - 1_000_000.0 + 600) for e in synthetic_events(k=0.005)]
+    for e in after:
+        for w in e.get("windows", []):
+            w["resets"] += t_change - 1_000_000.0 + 600
+    cal = calibrate(before + after[1:], "claude")
+    assert cal.changed > 0
+    assert cal.k["session"] == pytest.approx(0.005, rel=0.1)
+    # with too little data since the change, the old plan's fit stands
+    few = [e for e in after[1:] if e["t"] < t_change + 3 * HOUR]
+    cal = calibrate(before + few, "claude")
+    assert cal.k["session"] == pytest.approx(0.01, rel=0.1)
+    assert cal.fits["session"]["before_change"]
+
+
 def test_calibrate_ignores_other_clis_and_released_attempts():
     ev = synthetic_events()
     ev.insert(0, {"t": 0, "w": "cx", "ph": "B", "span": "agent", "cli": "codex"})
@@ -159,6 +177,15 @@ def test_planner_bind_fits_the_reservation_to_the_claim(tmp_path):
     p.bind(rid, "w", "some/task", "review")
     [r] = p.ledger.load()
     assert (r.task, r.kind, r.rate) == ("some/task", "review", pytest.approx(10.0))
+
+
+def test_planner_plans_only_the_reported_windows(tmp_path):
+    # a plan with only a weekly window: the calibrated 5-hour fit does not limit claims
+    week = Window("weekly_all", 0.0, 0.5, 3.5 * 86400)
+    cal = cal_with(work=(200.0, 1.0))  # 200% of a 5-hour window, if there were one
+    cal.k["weekly_all"] = 0.0001
+    kinds, _, why = planner(tmp_path, [week], cal).admit("w", ("work",))
+    assert kinds == ("work",) and "session" not in why
 
 
 def test_ledger_drops_reservations_of_dead_processes(tmp_path):
