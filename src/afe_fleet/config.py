@@ -214,6 +214,16 @@ class HostConfig:
     max_open_prs: int | None = None
     # warn when a subscription window has less than this fraction of its limit left; 0: never
     usage_warning: float = 0.1
+    # the usage plan (usageplan.py): claim only what is expected to fit in every window, the
+    # account's running attempts included. cap = 1 - plan_margin; windows of a day or more also
+    # plan_pace * elapsed + plan_allowance (plan_pace 0: none). plan_account names the ledger the
+    # workers sharing a subscription share (default: the agent CLI's name).
+    usage_plan: bool = True
+    plan_margin: float = 0.05
+    plan_pace: float = 1.0
+    plan_allowance: float = 0.05
+    plan_quantile: float = 0.9  # an attempt's length is taken at this quantile of its kind's past ones
+    plan_account: str | None = None
     agent: AgentConfig = field(default_factory=AgentConfig)
 
     @staticmethod
@@ -262,7 +272,18 @@ class HostConfig:
             max_open_prs=_count(_first(overrides.get("max_open_prs"), w.get("max_open_prs")),
                                 f"{path}: [worker] max_open_prs"),
             usage_warning=_fraction(_first(overrides.get("usage_warning"), w.get("usage_warning"), 0.1),
-                                    f"{path}: [worker] usage_warning"))
+                                    f"{path}: [worker] usage_warning"),
+            usage_plan=_flag(_first(overrides.get("usage_plan"), w.get("usage_plan"), True),
+                             f"{path}: [worker] usage_plan"),
+            plan_margin=_fraction(_first(overrides.get("plan_margin"), w.get("plan_margin"), 0.05),
+                                  f"{path}: [worker] plan_margin"),
+            plan_pace=_fraction(_first(overrides.get("plan_pace"), w.get("plan_pace"), 1.0),
+                                f"{path}: [worker] plan_pace"),
+            plan_allowance=_fraction(_first(overrides.get("plan_allowance"), w.get("plan_allowance"), 0.05),
+                                     f"{path}: [worker] plan_allowance"),
+            plan_quantile=_fraction(_first(overrides.get("plan_quantile"), w.get("plan_quantile"), 0.9),
+                                    f"{path}: [worker] plan_quantile"),
+            plan_account=overrides.get("plan_account") or w.get("plan_account"))
         if agent.runtime not in ("container", "docker", "local"):
             raise ValueError(f"{path}: [agent] runtime must be local, container or docker")
         if agent.cli == "codex" and agent.runtime == "docker":
@@ -276,6 +297,12 @@ def _positive(v: object, what: str) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
         raise ValueError(f"{what} must be a positive number, not {v!r}")
     return float(v)
+
+
+def _flag(v: object, what: str) -> bool:
+    if not isinstance(v, bool):  # "false" would be truthy
+        raise ValueError(f"{what} must be true or false, not {v!r}")
+    return v
 
 
 def _first(*vs: object) -> object:

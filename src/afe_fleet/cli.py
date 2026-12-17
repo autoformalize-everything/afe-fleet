@@ -24,6 +24,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -78,6 +79,47 @@ def _admin_coord(loaded: Loaded, store: str = "lock.git"):
 
 # -- worker ------------------------------------------------------------------------------------
 
+def _planner(host, usage, fleet: str):
+    from .usageplan import Planner
+    home = fleet_home(fleet)
+    return Planner(host.agent.cli, usage, home / "usage", home / "events", account=host.plan_account,
+                   margin=host.plan_margin, pace=host.plan_pace, allowance=host.plan_allowance,
+                   quantile=host.plan_quantile)
+
+
+def cmd_usage(args) -> int:
+    from .usageplan import Expect
+    loaded = load(args.source)
+    host = HostConfig.load(loaded.fleet.name, Path(args.host_config) if args.host_config else None)
+    usage = Usage(host.agent.cli, host.agent.usage_command or None, exe=os.path.expanduser(host.agent.command[0]))
+    planner = _planner(host, usage, loaded.fleet.name)
+    if args.recalibrate:
+        planner.refresh = 0
+    cal, windows, running, ps = planner.status()
+    print(f"calibration of {time.strftime('%Y-%m-%d %H:%M', time.gmtime(cal.at))} UTC:")
+    for w in sorted(cal.k):
+        f = cal.fits.get(w, {})
+        print(f"  {w}: {cal.k[w]:.5f} of the limit per agent dollar (a limit is ${1 / cal.k[w]:,.0f}), "
+              f"{cal.external[w]:.4f} per hour outside the fleet; {f.get('intervals')} intervals, R² {f.get('r2')}")
+    print(f"attempts (dollars per hour while running, mean hours, hours at {planner.quantile:.0%}):")
+    for key in sorted(cal.attempts):
+        e = Expect.of(tuple(x) for x in cal.attempts[key])
+        print(f"  {key.replace(chr(9), ' ')}: ${e.rate:.1f}/h, {sum(e.hours) / len(e.hours):.2f} h, "
+              f"{e.length(planner.quantile):.2f} h ({len(e.hours)} attempts)")
+    print("reservations:" if running else "reservations: none")
+    for r in running:
+        print(f"  {r.worker} {r.kind} {r.task or '(claiming)'}: ${r.rate:.1f}/h, "
+              f"{(planner.clock() - r.start) / 3600:.2f} h so far, "
+              f"{r.expect().remaining((planner.clock() - r.start) / 3600, planner.quantile):.2f} h left "
+              f"(at {planner.quantile:.0%})")
+    if windows is None:
+        print("usage: unknown")
+        return 1
+    for p in ps:
+        print(f"  {p.describe()}")
+    return 0
+
+
 def cmd_worker(args) -> int:
     from .worker import LimitPause, Worker, run_slots
     loaded = load(args.source)
@@ -89,7 +131,8 @@ def cmd_worker(args) -> int:
                                kinds=args.kinds.split(",") if args.kinds else None, filters=args.filter,
                                model=args.model, effort=args.effort, spare_capacity=args.spare_capacity,
                                spare_ease_in=args.spare_ease_in, spare_allowance=args.spare_allowance,
-                               max_open_prs=args.max_open_prs, usage_warning=args.usage_warning)
+                               max_open_prs=args.max_open_prs, usage_warning=args.usage_warning,
+                               usage_plan=False if args.no_usage_plan else None)
 
     host = host_config(gh_user)
     if host.gh_user is None:
@@ -138,6 +181,12 @@ def cmd_worker(args) -> int:
         log.warning("no [worker] spare_capacity: this worker claims until the %s subscription is spent, "
                     "whatever else uses the account", host.agent.cli)
 
+    planner = _planner(host, usage, loaded.fleet.name) if host.usage_plan else None
+    if planner is not None:
+        log.info("planning %s usage (account %s): every window ≤ %g, weekly windows also ≤ %g × elapsed + %g",
+                 host.agent.cli, host.plan_account or host.agent.cli, 1 - host.plan_margin, host.plan_pace,
+                 host.plan_allowance)
+
     pause = LimitPause()  # one per process: a usage limit stops every slot's claims
 
     def make(slot: int) -> Worker:
@@ -147,6 +196,7 @@ def cmd_worker(args) -> int:
         w.usage = usage
         w.maintain = maintain
         w.capacity = capacity
+        w.planner = planner
         w.pause = pause
         if args.once:
             w.idle = 0
@@ -430,7 +480,15 @@ def parser() -> argparse.ArgumentParser:
     wr.add_argument("--usage-warning", type=float, metavar="FRACTION",
                     help="warn when a subscription window has less than this fraction of its limit left "
                          "(default 0.1; 0: never)")
+    wr.add_argument("--no-usage-plan", action="store_true",
+                    help="claim without the usage plan (usageplan.py): until the subscription refuses")
     wr.add_argument("--once", action="store_true", help="one claim and attempt, then exit")
+
+    u = sub.add_parser("usage", help="the subscription usage plan").add_subparsers(dest="action", required=True)
+    up = u.add_parser("plan", help="print the calibration, the reservations and the projection of each window")
+    up.add_argument("source")
+    up.add_argument("--host-config", help="per-host config (default ~/.config/afe-fleet/<fleet>.toml)")
+    up.add_argument("--recalibrate", action="store_true", help="fit the calibration again now")
 
     a = sub.add_parser("admin", help="run the admin").add_subparsers(dest="action", required=True)
     ar = a.add_parser("run", help="reconcile continuously")
@@ -504,7 +562,8 @@ def main(argv: list[str] | None = None) -> int:
     _setup_logging(args.verbose)
     try:
         return {"worker": cmd_worker, "admin": cmd_admin, "server": cmd_server, "status": cmd_status,
-                "timeline": cmd_timeline, "trace": cmd_trace, "fuzz": cmd_fuzz, "service": cmd_service}[args.cmd](args)
+                "timeline": cmd_timeline, "trace": cmd_trace, "fuzz": cmd_fuzz, "service": cmd_service,
+                "usage": cmd_usage}[args.cmd](args)
     except (ValueError, FileNotFoundError, RuntimeError) as e:
         log.error("%s", e)
         return 2

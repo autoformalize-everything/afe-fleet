@@ -130,6 +130,9 @@ kinds = ["review", "work"]
 filters = ["zlib/*"]       # globs on task ids; "!x/*" excludes: ["*", "!zlib/slow/*"]
 push = "fork"              # push work branches to your fork ("origin" if you can push upstream)
 # max_open_prs = 2          # start no new work while 2 of this worker's PRs await review or merging
+# usage_plan = true        # claim only what fits in the subscription's windows (below)
+# plan_pace = 1.0          # ... spreading weekly limits over the week (0: no pace line)
+# plan_account = "max1"    # the ledger shared by the workers on one subscription (default: the CLI)
 # spare_capacity = 1.0     # claim only with spare subscription capacity (below)
 # usage_warning = 0.1      # warn when a usage window has less than 10% left
 # spare_ease_in = 0.1      # ... with a head start after each window resets
@@ -210,6 +213,44 @@ review its own PRs, so with nothing else to review it would keep opening new one
 (across its slots) await review or merging, it starts no new work. It still reviews and still
 continues tasks that already have a PR (changes requested, merge conflicts); otherwise it idles
 until its PRs move.
+
+### The usage plan
+
+Every worker plans its claims against the agent subscription's rate-limit windows, by default
+(`usageplan.py`). Before a claim it projects each window to the end of the work already committed:
+
+    used + running attempts' expected rest + the new attempt + outside use  ≤  cap
+
+and claims only the kinds for which every window stays under its cap: work and reviews, or only
+reviews when work does not fit. The caps are `1 − plan_margin` (0.95) for every window, and for
+windows of a day or more also a pace line, `plan_pace × elapsed + plan_allowance`
+(1.0 × elapsed + 0.05) at the attempt's expected end. The pace line spreads a weekly limit over
+the week: without it, workers spend the week in its first days and then wait for the reset,
+with every other use of the account.
+
+- **The ledger.** The workers that share a subscription share a ledger,
+  `<fleet home>/usage/<account>.ledger.json` (`plan_account`, default the CLI's name: name it
+  per subscription when one host has several). Each attempt holds a reservation in it from before
+  its claim to its end, with its expected cost and length. A claim checks and reserves under the
+  ledger's lock, so two workers cannot both take the last room. Reservations of processes that
+  have exited are dropped.
+- **The calibration**, refitted hourly from the fleet's event log into
+  `<account>.calibration.json`:
+  - per window, the fraction of the limit one dollar of agent cost uses, and the account's use
+    per hour outside the fleet (interactive sessions), by a least-squares fit of the usage
+    readings' rises on the cost the fleet's agents reported between them;
+  - per worker and kind, the dollars per hour and the lengths of its last 50 attempts (the
+    fleet's when a worker has fewer than 5).
+
+  An attempt's length is taken at `plan_quantile` (0.9) of those lengths. The attempts a limit
+  cuts off are the long ones: on three days of the bzip2 trial, the mean admitted 12 of the 18
+  attempts the 5-hour limit cut off, and the 0.9 quantile 1, at the cost of 30 of 95 other claims
+  deferred.
+
+`afe-fleet usage plan <source> [--host-config ...] [--recalibrate]` prints the calibration, the
+reservations and each window's projection. `usage_plan = false` (`worker run --no-usage-plan`)
+turns the plan off. It gates claims only: a running attempt is never interrupted, and when an
+estimate is wrong the provider's limit still stops the agent and the worker pauses until the reset.
 
 ### Spare capacity
 
