@@ -7,7 +7,7 @@ Set in any of these `[agent]` tables, each optionally with per-kind sub-tables:
     effort = "high"
 
     [agent.review]          # overrides the above for reviews
-    model = "opus-5.5"
+    model = "opus-5.6"
 
 Precedence, highest first (the first table that sets a field wins, field by field):
 
@@ -30,8 +30,10 @@ from dataclasses import dataclass
 MODEL_ALIASES = {
     "fable-5.2": "claude-fable-5-2",
     "fable-5.1": "claude-fable-5-1",
+    "opus-5.6": "claude-opus-5-6",
     "opus-5.5": "claude-opus-5-5",
     "opus-5": "claude-opus-5",
+    "sonnet-5.6": "claude-sonnet-5-6",
     "sonnet-5.5": "claude-sonnet-5-5",
     "sonnet-5": "claude-sonnet-5",
     "haiku-5.5": "claude-haiku-5-5",
@@ -41,7 +43,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 KINDS = ("work", "review")
 
 # The lowest-precedence layer: what runs when nothing else says.
-DEFAULTS = {"model": "opus-5.5", "review": {"model": "sonnet-5.5"}}
+DEFAULTS = {"model": "opus-5.6", "review": {"model": "sonnet-5.6"}}
 
 
 def normalize_model(name: object) -> str:

@@ -146,7 +146,7 @@ max_wall = "4h"
 stall = "20m"
 verify_timeout = "1h"   # one run of the task's verify command; the default
 repairs = 2
-# model = "opus-5.5"       # host default when the task and project say nothing
+# model = "opus-5.6"       # host default when the task and project say nothing
 # effort = "high"
 ```
 
@@ -401,12 +401,11 @@ effort = "high"
 model = "fable-5.2"        # this project's work needs the strongest model
 ```
 
-**Defaults** when nothing sets a model: Opus 5.5 (`claude-opus-5-5`) for work, Sonnet 5.5
-(`claude-sonnet-5-5`) for review. Effort defaults to the agent CLI's own.
+**Defaults** when nothing sets a model: Opus 5.6 (`claude-opus-5-6`) for work, Sonnet 5.6
+(`claude-sonnet-5-6`) for review. Effort defaults to the agent CLI's own.
 
-- **Models:** `fable-5.2`, `fable-5.1`, `opus-5.5`, `opus-5`, `sonnet-5.5`, `sonnet-5`, `haiku-5.5`;
-  the family names `fable`, `opus`,
-  `sonnet`, `haiku` (the agent CLI picks the latest); or a full `claude-…` model ID.
+- **Models:** `fable-5.2`, `fable-5.1`, `opus-5.6`, `opus-5.5`, `opus-5`, `sonnet-5.6`,
+  `sonnet-5.5`, `sonnet-5`, `haiku-5.5`; the family names `fable`, `opus`, `sonnet`, `haiku` (the agent CLI picks the latest); or a full `claude-…` model ID.
 - **Effort:** `low`, `medium`, `high`, `xhigh`, `max`.
 - **Precedence**, field by field: `worker run --model/--effort`, then `task.toml`, then
   `project.toml`, then the host config, then the defaults above; within each,
