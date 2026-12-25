@@ -141,6 +141,21 @@ Write {out_dir}/review.json:
 {extra}"""
 
 
+# Sent in the same session when a review's turn ends and review.json gives no verdict.
+REVIEW_UNFINISHED = """Your turn ended, but {out_dir}/review.json has no verdict yet, so the review is not finished.
+Nothing wakes you when a command you left in the background ends: wait for it in the foreground
+now, or decide without it. Then write {out_dir}/review.json with "verdict": "approve" or
+"changes", as you were asked at the start, and finish."""
+
+VERDICTS = {"approve": Verdict.APPROVE, "changes": Verdict.CHANGES}
+
+
+def review_verdict(review: dict | None) -> Verdict:
+    """The verdict review.json gives; ABSTAIN when there is none, or no known one."""
+    v = (review or {}).get("verdict")
+    return VERDICTS.get(v, Verdict.ABSTAIN) if isinstance(v, str) else Verdict.ABSTAIN
+
+
 def out_of_scope(git, base_ref: str, patterns: list[str]) -> list[str]:
     """The files this branch changes (committed since it left `base_ref`, staged, modified or
     untracked) that match none of the glob `patterns` (`*` crosses directories)."""
@@ -326,7 +341,8 @@ class Worker:
             self.idle = min(self.idle, wait)
             return False
         if self.infra_failures >= 2:
-            log.warning("two infrastructure failures in a row; backing off before claiming again")
+            log.warning("two attempts in a row failed before doing their job (is the agent signed in?); "
+                        "backing off before claiming again")
             self.infra_failures = 0
             with self.ev.span("idle", reason="backoff", planned=600):
                 self.stop.wait(600)
@@ -770,13 +786,26 @@ class Worker:
                                       extra=proj.get("review_prompt", ""), **rt.paths(ws))
         choice = self._choice(td, "review")
         log.info("%s: reviewing (%s)", lease.task, choice.describe())
-        run = run_agent(rt, ws, prompt, cancel=cancel, repairs=0, verify=lambda: Verify(True, ""), choice=choice)
+
+        def finished() -> Verify:
+            done = review_verdict(self._read_json(ws.out / "review.json")) is not Verdict.ABSTAIN
+            return Verify(done, "" if done else "no verdict in review.json",
+                          repair=REVIEW_UNFINISHED.format(**rt.paths(ws)))
+
+        run = run_agent(rt, ws, prompt, cancel=cancel, verify=finished, choice=choice)
         if lease.extra.get("fenced"):
             raise Fenced(f"{lease.task}: lease lost during review")
         review = {} if lease.extra.get("shutdown") else (self._read_json(ws.out / "review.json") or {})
-        verdict = {"approve": Verdict.APPROVE, "changes": Verdict.CHANGES}.get(review.get("verdict"),
-                                                                              Verdict.ABSTAIN)
-        summary = review.get("summary") or f"review ended without a verdict ({run.reason})"
+        verdict = review_verdict(review)
+        summary = review.get("summary") or "; ".join(
+            [f"review ended without a verdict ({run.reason})", *run.errors[-1:]])
+        # A review that comes to nothing leaves the task claimable at once, so a worker whose agent
+        # cannot run (signed out, refused) would claim it again for ever: it backs off like a work
+        # attempt's infrastructure failure. The usage pause covers a limit; a shutdown is neither.
+        if verdict is not Verdict.ABSTAIN:
+            self.infra_failures = 0
+        elif run.limited_until is None and not lease.extra.get("shutdown"):
+            self.infra_failures += 1
         if run.limited_until is not None and not lease.extra.get("shutdown"):  # (a review has no spec_issue)
             self._limit_hit(lease.task, run.limited_until)
             if verdict is Verdict.ABSTAIN:

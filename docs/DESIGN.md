@@ -294,6 +294,7 @@ Work branch name `task/<task-id>/e<epoch>`; PR found by head branch before creat
 - Every stdout line is appended to `transcript.jsonl` and counts as liveness. Non-JSON lines are logged, not fatal.
 - Record `session_id` from the `system/init` line in the journal.
 - On a `result` line, run the project's `verify` command in the container. If it fails and repairs remain (default 2), send the log back as the next `user` message. The agent's own claim of success is never trusted.
+- A review's check is that `review.json` gives a verdict. If it does not (an agent that left a check in the background and ended its turn), the agent is told so in the same session, as often as `repairs` allows.
 - Soft deadline: send "commit, write result.json, stop". Hard deadline five minutes later: `docker kill`.
 - Stall (no output for `stall` minutes): kill, resume once, then give up.
 - Set `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS` to the time remaining so a tool call cannot outlive the attempt.
@@ -492,7 +493,7 @@ Even then, any grantee can write any task's status. The audit catches illegal tr
 | Agent says done but is not | Worker verify, CI, review | `partial`, `rework` or `changes` |
 | Agent exits with no result file | Supervisor | Diff present → `partial`; else `failure` |
 | Model quota or API outage | Result classification | Lease released at once; worker sleeps until reset and re-checks every 30 s |
-| Broken worker (auth, disk, docker) | Preflight; two infra failures in a row | Stops claiming; backs off; never burns through the task list |
+| Broken worker (auth, disk, docker) | Preflight; two infra failures, or reviews without a verdict, in a row | Stops claiming; backs off; never burns through the task list |
 | GitHub outage or rate limit | Git and API errors | Nothing transitions; timers restart afterwards; everything resumes |
 | Admin down | — | Nothing merges or expires; workers keep working; no state lost |
 | Admin crashes between merge and accept | Next sweep | PR already merged → `accept` |
