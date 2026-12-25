@@ -9,6 +9,8 @@ FAKE_AGENT selects the behaviour:
   uncommitted  write solution.txt but do not commit (the worker commits it)
   approve      review.json approve
   changes      review.json changes
+  forget       the first turn writes no review.json; a later one approves
+  no_verdict   never writes review.json
   hang         print init, then never answer
   spec_broken  change nothing; result.json spec_broken with a well-formed spec_issue
   spec_broken_bare     change nothing; result.json spec_broken without a spec_issue
@@ -116,8 +118,9 @@ for line in sys.stdin:
             res["spec_issue"] = {"kind": "paths_too_narrow", "evidence": "TASK.md:1 needs spec/X.lean",
                                  "suggested_fix": "add spec/X.lean to paths"}
         (out / "result.json").write_text(json.dumps(res))
-    elif mode in ("approve", "changes"):
-        (out / "review.json").write_text(json.dumps({"verdict": mode, "summary": f"fake review: {mode}",
+    elif mode in ("approve", "changes") or (mode == "forget" and turn > 1):
+        verdict = "approve" if mode == "forget" else mode
+        (out / "review.json").write_text(json.dumps({"verdict": verdict, "summary": f"fake review: {verdict}",
                                                      "comments": [{"path": "solution.txt", "line": 1,
                                                                    "body": "looked at it"}]}))
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": f"turn {turn}"}]}})
