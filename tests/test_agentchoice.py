@@ -13,6 +13,8 @@ from afe_fleet.model import Need
 
 def test_aliases_and_full_ids():
     assert normalize_model("fable-5.2") == "claude-fable-5-2"
+    assert normalize_model("opus-5.6") == "claude-opus-5-6"
+    assert normalize_model("sonnet-5.6") == "claude-sonnet-5-6"
     assert normalize_model("opus-5.5") == "claude-opus-5-5"
     assert normalize_model("sonnet-5.5") == "claude-sonnet-5-5"
     assert normalize_model("opus") == "opus"  # the CLI resolves the family to its latest model
@@ -40,8 +42,8 @@ def test_precedence_field_by_field_and_per_kind():
     # the CLI beats everything
     assert choose("review", {"model": "sonnet-5.5"}, task, project, host).model == "claude-sonnet-5-5"
     # nothing set anywhere: the built-in defaults, Opus for work and Sonnet for review
-    assert choose("work", cli, {}, {}, {}, DEFAULTS) == AgentChoice("claude-opus-5-5", None)
-    assert choose("review", cli, {}, {}, {}, DEFAULTS) == AgentChoice("claude-sonnet-5-5", None)
+    assert choose("work", cli, {}, {}, {}, DEFAULTS) == AgentChoice("claude-opus-5-6", None)
+    assert choose("review", cli, {}, {}, {}, DEFAULTS) == AgentChoice("claude-sonnet-5-6", None)
     # a host-level [agent] model beats the built-in [agent.review] default
     assert choose("review", {}, {}, {}, {"model": "fable-5.2"}, DEFAULTS).model == "claude-fable-5-2"
     assert choose("work") == AgentChoice(None, None)
@@ -123,7 +125,7 @@ def test_worker_uses_the_built_in_defaults(world, tmp_path):
         w.host.agent.env["FAKE_AGENT_ARGV_LOG"] = str(log)
     assert a.run_once() and b.run_once()
     work_argv, review_argv = [json.loads(line) for line in log.read_text().splitlines()]
-    assert work_argv[-2:] == ["--model", "claude-opus-5-5"]
+    assert work_argv[-2:] == ["--model", "claude-opus-5-6"]
     assert "--disallowedTools" in work_argv and "Agent" in work_argv  # no subagents by default
-    assert review_argv[-2:] == ["--model", "claude-sonnet-5-5"]
-    assert status(world, "demo/a").last["agent"] == {"model": "claude-sonnet-5-5", "effort": None}
+    assert review_argv[-2:] == ["--model", "claude-sonnet-5-6"]
+    assert status(world, "demo/a").last["agent"] == {"model": "claude-sonnet-5-6", "effort": None}
